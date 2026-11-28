@@ -36,7 +36,7 @@ def render_fixture(cam: Camera, pose, scale: float = 1.0) -> np.ndarray:
         uv, z = cam.project(pts)
         if (z <= 0.01).any():
             continue
-        hull = cv2.convexHull(((uv + 0.5) * scale * 16).astype(np.int32))
+        hull = cv2.convexHull((((uv + 0.5) * scale - 0.5) * 16).astype(np.int32))  # pixel centres at integers
         cv2.fillConvexPoly(out, hull, 1, lineType=cv2.LINE_8, shift=4)
     return out
 
@@ -78,7 +78,7 @@ def init_from_mask(cam: Camera, mask: np.ndarray) -> tuple[float, float]:
 
 # Mean offset of the box-model fit from the true pose, fixture frame (metres), measured on 40 wide-variation
 # episodes (std 0.5 / 0.9 mm): the printed mesh is not exactly the box model.
-FIT_BIAS_LOCAL = (-0.00115, 0.00117)
+FIT_BIAS_LOCAL = (0.0, 0.0)
 
 
 def fit_fixture(views, init_xy=None, yaw0: float = FIX_NOMINAL[2], yaw_span: float = math.radians(50)):

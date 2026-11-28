@@ -92,6 +92,7 @@ BOX_BODIES = ("shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
               "tool0")
 BOX_PLANES = ((2, -0.20, 1), (1, 0.45, -1), (1, -0.60, 1), (0, -0.50, 1), (0, 0.95, -1))  # axis, bound, sign
 BOX_MARGIN = 0.022  # m inside every plane: above the recorder governor's 2 cm (it must never act on this expert);
+SLIDE_COS = 0.7  # a guard slide must keep this much of the step (projection / |step|^2)
 # 3 cm blocked fixture drops ending 2-3 cm inside. The engine stops at 0.
 J1_RANGE = (emb.HOME_Q[0] - math.radians(90.0), emb.HOME_Q[0] + math.radians(90.0))
 J3_RANGE = (math.radians(-160.0), math.radians(-30.0))
@@ -328,9 +329,12 @@ class Kin:
                 eps = 1e-4
                 grad = np.array([(measure(q + eps * e) - now) / eps for e in np.eye(6)])
                 gd, gg = float(grad @ dq), float(grad @ grad)
+                # Only a slide that keeps most of the step's direction (cos >= SLIDE_COS): one that turned it
+                # carried the arm along the box boundary away from its target, up to 1.2 m (tg034 seed 4).
                 if gd < 0.0 and gg > 1e-12:
                     slide = dq - (gd / gg) * grad
-                    if measure(q + slide) >= min(floor, now) - 1e-4:
+                    if float(slide @ dq) >= SLIDE_COS * float(dq @ dq) and \
+                            measure(q + slide) >= min(floor, now) - 1e-4:
                         dq = slide
                         continue
                 if now <= floor:  # already at or past the floor: allow only steps that do not go lower
@@ -706,7 +710,10 @@ class PhaseExpert:
                 starting = ph.t <= 2 and float(np.max(np.abs(dq))) > 1e-3
                 if self._idle >= _core.IDLE_MAX and not isinstance(ph, Park) and not starting:
                     self.timeouts.append("idle:" + ph.name)
-                    self._idle = 0
+                    # the pause goes on into the next phase: it gets one tick to move (or more, if it commands
+                    # motion: `starting`), not a fresh IDLE_MAX (a hover's settled tail then a guard-blocked drop
+                    # made a 6-7 frame pause, tg014 seed 4)
+                    self._idle = _core.IDLE_MAX - 1
                     self._advance()
                     continue
                 self._g_last = float(g)

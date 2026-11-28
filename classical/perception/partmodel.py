@@ -78,6 +78,18 @@ def render(cam: Camera, pieces: list[np.ndarray], x0: int, y0: int, w: int, h: i
     return out
 
 
+def render_soft(cam: Camera, pieces: list[np.ndarray], x0: int, y0: int, w: int, h: int) -> np.ndarray:
+    """Anti-aliased silhouette in [0, 1]: the cost becomes smooth in the pose (sub-pixel fits)."""
+    out = np.zeros((h, w), np.uint8)
+    for v in pieces:
+        uv, z = cam.project(v)
+        if (z <= 0.01).any():
+            continue
+        pts = ((uv - [x0, y0]) * 16).astype(np.int32)
+        cv2.fillConvexPoly(out, cv2.convexHull(pts), 255, lineType=cv2.LINE_AA, shift=4)
+    return out.astype(np.float32) * (1.0 / 255.0)
+
+
 # ----------------------------------------------------------------------------- leaning bolt
 LEAN_GAP = 0.0005
 LEAN_OVER_DEG = (3.0, 8.0)

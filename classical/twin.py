@@ -194,6 +194,8 @@ class Twin:
             if np.linalg.norm(d.qpos[adr:adr + 3] - pe.pos) < min_delta:
                 continue
             env._set_part(d, n, np.asarray(pe.pos, float), np.asarray(pe.quat, float))
+            if hasattr(env, "_start_xy") and n in env._start_xy:
+                env._start_xy[n] = np.asarray(pe.pos[:2], float).copy()   # base_ok: where it now stands
             moved.append(n)
         if scene.fixture_xy is not None:
             fp = env.fixture_pose
@@ -342,6 +344,14 @@ def from_estimate(spec, scene, settle: int = 40) -> Twin:
     seats = sorted({g.seat for g in env.task.goals if g.seat})
     env._clutter_decoys = tuple(Decoy(n, tuple(seats)) for n in env.active_clutter)
     tw.settle(settle)
+    # The engine records each part's start at reset (base_ok: a standing bolt a washer goes onto must stay where it
+    # started; progress distances): reset saw the dummy spawn slots, so record the estimated start instead.
+    env._start_xy = {tp.name: env.part_pose(tp.name)[0][:2].copy() for tp in env.task.parts}
+    try:
+        slots = env._tray_slots()
+        env._start_dist = [env._goal_distance(g, *slots.get(g.part, (0, 1))) for g in env.task.goals]
+    except Exception:
+        pass
     env.target = np.array(d.qpos[:6], float)
     env.q_cmd = np.array(d.qpos[:6], float)
     env.step_count = 0

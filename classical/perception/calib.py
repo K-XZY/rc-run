@@ -45,6 +45,19 @@ def calibrate_side(cam0: Camera, fixture_mask: np.ndarray, fixture_pose, points=
 
     a, b = np.radians(1.0), 0.01
     p0 = np.zeros(6)
+    # coarse pan/tilt search first: a tripod moved several cm or degrees puts the fixture far from where the
+    # nominal pose projects it, outside the local fit's reach
+    coarse = make_cost(0.25)
+    c0 = coarse(p0)
+    if c0 > 0.08:
+        best_c, best_p = c0, p0
+        for ax in np.radians(np.arange(-12.0, 12.1, 1.5)):
+            for ay in np.radians(np.arange(-12.0, 12.1, 1.5)):
+                q = np.array([ax, ay, 0.0, 0.0, 0.0, 0.0])
+                cq = coarse(q)
+                if cq < best_c:
+                    best_c, best_p = cq, q
+        p0 = best_p
     best = None
     for sc, steps in ((0.25, (a, b)), (scale, (0.3 * a, 0.3 * b)), (1.0, (0.1 * a, 0.1 * b))):
         cost = make_cost(sc)

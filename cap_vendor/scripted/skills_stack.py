@@ -76,6 +76,12 @@ class LevelPlace:
 
     def _axis(self, sim):
         tip, down = _bolt_axis(sim, self.bolt)
+        # never above the bolt's seated height: a washer jammed on the bolt lifts it with the hand on a re-pick,
+        # and a live target then followed the bolt up (tg026 seed 16: hover at 1.0 m)
+        bolt = part_of(sim, self.bolt)
+        seated = float(getattr(bolt, "head_height", 0.0)) + float(getattr(bolt, "length", 0.0))
+        if seated > 0.0 and float(tip[2]) > seated + 0.005:
+            tip = np.array([tip[0], tip[1], seated])
         return tip, down
 
     def _hand(self, sim, point, yaw=None):
@@ -132,7 +138,23 @@ class LevelPlace:
     def _drop(self, sim):
         self.cap = self.cap_final
         tip, down = self._axis(sim)
-        return self._hand(sim, tip + LEVEL_ENGAGE * down)
+        return self._hand(sim, tip + self._engage(sim) * down)
+
+    def _engage(self, sim) -> float:
+        """How far below the tip the washer is let go: LEVEL_ENGAGE, except where the washer's ring overlaps
+        the bolt head by under 3 mm (an M20 washer, 21 mm bore, on an M16 head, 24 mm: 1.5 mm). There it is
+        carried down the shank to 6 mm over the head first; let go 1.2 cm under the tip it fell 4 cm, landed
+        off-centre and tipped over the head's edge (tg026 seeds 14, 16)."""
+        if "engage" not in self._mem:
+            bolt = part_of(sim, self.bolt)
+            overlap = 0.5 * float(getattr(bolt, "across_flats", 0.0)) - 0.5 * float(getattr(self.part, "hole", 0.0))
+            depth = LEVEL_ENGAGE
+            if 0.0 < overlap < 0.003:
+                pts = sim.env.bolt_points(self.bolt)
+                shank = float(np.linalg.norm(np.asarray(pts["tip"]) - np.asarray(pts["under_head"])))
+                depth = max(LEVEL_ENGAGE, shank - 0.006)
+            self._mem["engage"] = depth
+        return self._mem["engage"]
 
     def _retreat(self, sim):
         if self.ex.phases[self.ex.i].t == 0:
@@ -171,6 +193,7 @@ def _bolt_axis(sim, bolt):
     return pts["tip"], down / np.linalg.norm(down)
 
 
+STAGE_CLEAR = 0.06  # m: the staging spot keeps the open fingers this far from the bolt axis
 TIGHT_FIT = 0.002  # m: bore minus shank below this takes the regrasp next to the bolt (M16 on M16: 1 mm)
 
 
@@ -234,11 +257,17 @@ class StageRegrasp:
 
         def cam_at(tcp, h_):
             return min(camcheck.cam_clearance_at(sim, tcp, T @ down_R(h_)) for T in tilts)
-        for rad in (0.065, 0.08, 0.10, 0.12):
+        for rad in (0.08, 0.10, 0.12, 0.14):
             for k in range(16):
                 a = 2 * math.pi * k / 16
                 xy = b + rad * np.array([math.cos(a), math.sin(a)])
                 if not (0.30 <= xy[0] <= 0.85 and -0.50 <= xy[1] <= 0.33 and math.hypot(*xy) <= 0.88):
+                    continue
+                # the open fingers (either heading) at least 6 cm from the bolt's axis: set down 6.5 cm off
+                # centre with a finger pointing at it, the washer knocked the bolt over (tg024 seed 19)
+                near = min(float(np.linalg.norm(xy + sg * (r_w + 0.03) * np.array([math.cos(h_), math.sin(h_)])
+                                                - b)) for h_ in (self.lp.heading,) for sg in (-1.0, 1.0))
+                if near < STAGE_CLEAR:
                     continue
                 if fx.distance(xy) < r_w + 0.08:  # the open fingers and the pick's approach clear of the block
                     continue
@@ -286,8 +315,8 @@ class StageRegrasp:
                    max_steps=250, grip_fn=hold),
             # named outside the behaviour tree's holding phases: a washer that slips out of the pads while being
             # set down lands where it should anyway (a "slipped" recovery there restarted the whole leaf)
-            MoveTo(P + "stage:setdown", self._lower, CLOSED, vmax=0.12, wmax=1.0, tol_pos=0.003, tol_rot=0.05,
-                   max_steps=80, grip_fn=hold),
+            MoveTo(P + "stage:setdown", self._lower, CLOSED, vmax=0.06, wmax=1.0, tol_pos=0.003, tol_rot=0.05,
+                   max_steps=100, grip_fn=hold),  # slower set-down (0.12 m/s knocked the bolt with it)
             Grip(P + "stage:release", OPEN, min_steps=6, max_steps=30),
             Wait(P + "stage:settle", 4, OPEN),
             MoveTo(P + "stage:rise", self._rise, OPEN, vmax=0.15, tol_pos=0.006, tol_rot=0.1, max_steps=40),

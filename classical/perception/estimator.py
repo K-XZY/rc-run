@@ -21,7 +21,8 @@ from .cameras import SIDE_FOVY, side_nominal, wrist_camera
 from .fixture import cyan_mask, fill_holes, fit_fixture
 from .geometry import Camera, wrap
 from .kit import KIT
-from .partmodel import lean_pieces, lean_pose, render, start_pose, tip_over_angle, world_pieces  # noqa: F401
+from . import onfixture as onfix
+from .partmodel import lean_pieces, lean_pose, render, render_soft, start_pose, tip_over_angle, world_pieces  # noqa: F401
 
 CAMS = ("wrist", "left", "right")
 KINDS = {3: "bolt", 4: "nut", 5: "washer"}
@@ -45,6 +46,7 @@ class Det:
     centroid: np.ndarray
     clipped: bool             # touches the border or an occluder
     world: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    extra: dict = field(default_factory=dict)
 
 
 def _robot_mask_wrist() -> np.ndarray:
@@ -71,6 +73,7 @@ def detections(cam_name: str, labels: np.ndarray, roi: np.ndarray | None = None,
         win = lab[y0:y1, x0:x1]
         m = win == i
         others = (win > 0) & ~m
+        fix_w = (labels[y0:y1, x0:x1] == 1) & ~m
         care = ~(others | (occl[y0:y1, x0:x1] & ~m))
         kinds = labels[y:y + bh, x:x + bw][lab[y:y + bh, x:x + bw] == i]
         counts = {KINDS[k]: int(np.count_nonzero(kinds == k)) for k in KINDS}
@@ -79,12 +82,15 @@ def detections(cam_name: str, labels: np.ndarray, roi: np.ndarray | None = None,
         kind = max(prob, key=prob.get)
         clipped = (x <= 1 or y <= 1 or x + bw >= W - 1 or y + bh >= H - 1
                    or bool(np.any(occl_d[y:y + bh, x:x + bw][lab[y:y + bh, x:x + bw] == i])))
-        out.append(Det(cam_name, kind, prob, x0, y0, x1 - x0, y1 - y0, m, care, int(area),
-                       np.array(cents[i]), clipped))
+        det = Det(cam_name, kind, prob, x0, y0, x1 - x0, y1 - y0, m, care, int(area), np.array(cents[i]), clipped)
+        det.extra = {"fixture": fix_w}
+        out.append(det)
     return out
 
 
 def iou_cost(cam: Camera, det: Det, pieces, shift=None) -> float:
+    if SOFT_FIT and shift is None:
+        return soft_iou_cost(cam, det, pieces)
     r = render(cam, pieces, det.x0, det.y0, det.w, det.h).astype(bool)
     if shift is not None:
         ys, xs = np.nonzero(r)
@@ -93,29 +99,59 @@ def iou_cost(cam: Camera, det: Det, pieces, shift=None) -> float:
         dx = int(round(det.centroid[0] - det.x0 - xs.mean()))
         dy = int(round(det.centroid[1] - det.y0 - ys.mean()))
         r = np.roll(np.roll(r, dy, 0), dx, 1)
-    r &= det.care
     o = det.mask
+    # model pixels on the fixture count a little: a part is rarely behind the fixture (tray walls aside), so a
+    # model that only "explains" its size by hiding behind the fixture should not win for free
+    fx = det.extra.get("fixture")
+    hidden = np.count_nonzero(r & fx) if fx is not None else 0
+    r &= det.care
     inter = np.count_nonzero(r & o)
-    union = np.count_nonzero(r | o)
+    union = np.count_nonzero(r | o) + FIXTURE_HIDDEN_WEIGHT * hidden
     return 1.0 - inter / max(union, 1)
+
+
+def soft_iou_cost(cam: Camera, det: Det, pieces) -> float:
+    r = render_soft(cam, pieces, det.x0, det.y0, det.w, det.h)
+    o = det.extra.get("soft")
+    if o is None:
+        o = det.extra["soft"] = cv2.GaussianBlur(det.mask.astype(np.float32), (3, 3), 0.6)
+    fx = det.extra.get("fixture")
+    hidden = float(r[fx].sum()) if fx is not None else 0.0
+    r = r * det.care
+    inter = float(np.minimum(r, o).sum())
+    union = float(np.maximum(r, o).sum()) + FIXTURE_HIDDEN_WEIGHT * hidden
+    return 1.0 - inter / max(union, 1.0)
+
+
+SOFT_FIT = False  # anti-aliased fit: no better on hover refine (bolts 0.50 vs 0.38 mm), kept for experiments
+FIXTURE_HIDDEN_WEIGHT = 0.3
+START_CHANGE_PENALTY = 0.06
 
 
 @dataclass
 class Hyp:
     part: str
     start: str
-    params: np.ndarray     # (x, y, yaw) or, leaning, (u, over_deg)
+    params: np.ndarray     # (x, y, yaw) or, leaning, (u, over_deg); seated: (dx, dy, dyaw)
     cost: float = 1.0
+    base: str = "table"    # table | tray | a seat id (seated on the block)
 
     def pieces(self, fixture):
         if self.start == "leaning":
             return lean_pieces(self.part, fixture, self.params[0], self.params[1])
-        return world_pieces(self.part, self.start, *self.params)
+        if self.base == "table":
+            return world_pieces(self.part, self.start, *self.params)
+        return onfix.pieces_at(self.part, *self.pose(fixture))
 
     def pose(self, fixture):
         p = KIT[self.part]
         if self.start == "leaning":
             return lean_pose(p, fixture, self.params[0], tip_over_angle(p) + math.radians(self.params[1]))
+        if self.base == "tray":
+            return onfix.tray_pose(self.part, self.start, *self.params)
+        if self.base != "table":
+            seat = next(g for g in onfix.SEATS if g.seat_id == self.base)
+            return onfix.seated_pose(self.part, seat, fixture, *self.params)
         return start_pose(p, self.start, *self.params)
 
 
@@ -130,9 +166,10 @@ def _pca_yaw(cam: Camera, det: Det, z: float) -> float:
 
 
 class SceneEstimator:
-    def __init__(self, segmenter=None, calibrate: bool = True):
+    def __init__(self, segmenter=None, calibrate: bool = True, on_fixture: bool = True):
         self.segmenter = segmenter
         self.calibrate = calibrate
+        self.on_fixture = on_fixture
         self.robot_wrist = _robot_mask_wrist()
         self._roi = {}
         self.notes: list[str] = []
@@ -148,7 +185,8 @@ class SceneEstimator:
         return {c: labs[i] for i, c in enumerate(CAMS)}
 
     # ------------------------------------------------------------------ main
-    def estimate(self, images: dict, goal=None, proprio=None, expect=None) -> SceneEstimate:
+    def estimate(self, images: dict, goal=None, proprio=None, expect=None,
+                 prior: SceneEstimate | None = None) -> SceneEstimate:
         """Each stage falls back on failure (noted in self.notes): fixture -> nominal pose, side calibration ->
         the previous cameras, parts -> those fitted so far."""
         from .kit import FIX_NOMINAL
@@ -158,17 +196,25 @@ class SceneEstimator:
         cams = {"wrist": wrist_camera(q), "left": side_nominal("left"), "right": side_nominal("right")}
         labels = self.segment({c: images[c] for c in CAMS})
         # fixture: cyan in the wrist view (exact camera); robot pixels do not count
-        cyan = {c: fill_holes(cyan_mask(images[c])) for c in CAMS}
+        # fixture pixels: HSV cyan OR the segmenter's fixture class (robust to dark or tinted light)
+        cyan = {c: fill_holes((cyan_mask(images[c]) | (labels[c] == 1)).astype(np.uint8)) for c in CAMS}
         valid_w = (~cv2.dilate(self.robot_wrist.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
                    ).astype(np.uint8)
-        try:
-            fx, fy, fyaw, fcost = fit_fixture([(cams["wrist"], cyan["wrist"], valid_w)])
-        except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"fixture fit failed: {exc!r}")
-            fx, fy, fyaw = FIX_NOMINAL
+        if prior is not None:
+            # mid-episode: the fixture never moves and the tripods neither; keep the step-0 estimate of both
+            fx, fy, fyaw = float(prior.fixture_xy[0]), float(prior.fixture_xy[1]), float(prior.fixture_yaw)
+            for c in ("left", "right"):
+                if c in (prior.cameras or {}):
+                    cams[c] = Camera.from_mujoco(prior.cameras[c][0], prior.cameras[c][1], SIDE_FOVY)
+        else:
+            try:
+                fx, fy, fyaw, fcost = fit_fixture([(cams["wrist"], cyan["wrist"], valid_w)])
+            except Exception as exc:  # noqa: BLE001
+                self.notes.append(f"fixture fit failed: {exc!r}")
+                fx, fy, fyaw = FIX_NOMINAL
         fixture = (fx, fy, fyaw)
         # side cameras: fixture silhouette (pose from the wrist view)
-        if self.calibrate:
+        if self.calibrate and prior is None:
             for c in ("left", "right"):
                 try:
                     if cyan[c].sum() > 500:
@@ -179,7 +225,7 @@ class SceneEstimator:
         try:
             dets = {c: detections(c, labels[c]) for c in CAMS}
             parts, fits = self._parts(cams, dets, fixture, labels)
-            if self.calibrate and any(f["wrist"] for f in fits):
+            if self.calibrate and prior is None and any(f["wrist"] for f in fits):
                 parts = self._second_pass(cams, cyan, dets, fits, fixture)
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"parts failed: {exc!r}")
@@ -223,8 +269,38 @@ class SceneEstimator:
         return parts
 
     # ------------------------------------------------------------------ parts
+    def _region(self, cam: Camera, d: Det, lab: np.ndarray | None, fixture) -> str:
+        """table | tray | block: where a detection lies, from its back-projections and the fixture pixels around it."""
+        kz = _KIND_Z[d.kind]
+        p_table = cam.to_plane(d.centroid[None], kz)[0][:2]
+        frac = 0.0
+        if lab is not None:
+            win = lab[d.y0:d.y0 + d.h, d.x0:d.x0 + d.w]
+            ring = cv2.dilate(d.mask.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & ~d.mask
+            if ring.any():
+                frac = float(np.mean(win[ring] == 1))
+        inside = onfix.in_tray(fixture, p_table, 0.0) or onfix.on_block(fixture, p_table, -0.005)
+        if not inside and frac < 0.5:
+            return "table"
+        p_tray = cam.to_plane(d.centroid[None], onfix.TRAY_FLOOR + kz)[0][:2]
+        if onfix.in_tray(fixture, p_tray, 0.008):
+            return "tray"
+        p_top = cam.to_plane(d.centroid[None], onfix.BLOCK_TOP + 0.01)[0][:2]
+        if onfix.on_block(fixture, p_top, 0.005):
+            return "block"
+        return "table"
+
     def _parts(self, cams, dets, fixture, labels=None):
         labels = labels or {}
+        regions = {"table": {}, "tray": {}, "block": {}}
+        for c, ds in dets.items():
+            for d in ds:
+                r = self._region(cams[c], d, labels.get(c), fixture) if self.on_fixture else "table"
+                regions[r].setdefault(c, []).append(d)
+        extra = []
+        if self.on_fixture:
+            extra = self._fixture_parts(cams, regions["tray"], regions["block"], fixture)
+        dets = {c: regions["table"].get(c, []) for c in dets}
         for c, ds in dets.items():
             for d in ds:
                 d.world = cams[c].to_plane(d.centroid[None], _KIND_Z[d.kind])[0]
@@ -256,7 +332,124 @@ class SceneEstimator:
                 continue
             out.append(r[0])
             fits.append(dict(est=r[0], hyp=r[1], cluster=cl, wrist=r[2]))
-        return out, fits
+        return self._dedupe(out, extra, fixture), fits
+
+    def _dedupe(self, table: list[PartEstimate], fixed: list[PartEstimate], fixture) -> list[PartEstimate]:
+        """Drop table parts outside the table area or inside the fixture's footprint (a tray or block part
+        seen at the wrong height), then duplicates (one part split over views or regions): higher conf wins."""
+        from .parts import ROI_X, ROI_Y
+        keep_t = []
+        for e in table:
+            x, y = e.pos[:2]
+            if not (ROI_X[0] - 0.05 <= x <= ROI_X[1] + 0.05 and ROI_Y[0] - 0.05 <= y <= ROI_Y[1] + 0.05):
+                self.notes.append(f"dropped {e.part} outside the table area at {np.round(e.pos[:2], 3)}")
+                continue
+            if self.on_fixture and (onfix.in_tray(fixture, e.pos[:2], -0.005) or onfix.on_block(fixture, e.pos[:2], -0.01)):
+                self.notes.append(f"dropped table-fitted {e.part} inside the fixture footprint")
+                continue
+            keep_t.append(e)
+        # a part seated on the block sticks up; side views see it against the tray or the table behind it.
+        # A tray or table estimate that no wrist view supports, near a seated one, is that part again.
+        seated = [e for e in fixed if e.in_seat and e.in_seat != "tray"]
+        cands = []
+        for e in fixed + keep_t:
+            if all(e is not o for o in seated) and "wrist" not in (e.views or ["wrist"]) and any(
+                    np.linalg.norm(o.pos[:2] - e.pos[:2]) < 0.09 for o in seated):
+                self.notes.append(f"dropped side-only {e.part} next to a seated part")
+                continue
+            cands.append(e)
+        out: list[PartEstimate] = []
+        for e in sorted(cands, key=lambda e: -e.conf):
+            if any(np.linalg.norm(o.pos[:2] - e.pos[:2]) < 0.025 for o in out):
+                continue
+            out.append(e)
+        return out
+
+    # ------------------------------------------------------------------ parts on the fixture
+    @staticmethod
+    def _cluster(dets_by_cam: dict, cams, z_of, radius: float = 0.03) -> list[list[Det]]:
+        clusters: list[list[Det]] = []
+        for c in ("wrist", "right", "left"):
+            for d in sorted(dets_by_cam.get(c, []), key=lambda d: -d.area):
+                d.world = cams[c].to_plane(d.centroid[None], z_of(d))[0]
+                best, bd = None, radius
+                for cl in clusters:
+                    if any(o.cam == c for o in cl):
+                        continue
+                    dist = min(np.linalg.norm(o.world[:2] - d.world[:2]) for o in cl)
+                    if dist < bd:
+                        best, bd = cl, dist
+                (best.append(d) if best is not None else clusters.append([d]))
+        return clusters
+
+    def _fixture_parts(self, cams, tray: dict, block: dict, fixture) -> list[PartEstimate]:
+        out = []
+        for cl in self._cluster(tray, cams, lambda d: onfix.TRAY_FLOOR + _KIND_Z[d.kind]):
+            r = self._safe_fit(cams, cl, fixture, base="tray")
+            # a part seated in a bore next to the tray sticks up and back-projects into the tray: compare
+            try:
+                alt = self._fit_seated(cams, cl, fixture)
+            except Exception:  # noqa: BLE001
+                alt = None
+            if alt is not None and (r is None or 1.0 - alt.conf < r[1].cost - 0.02):
+                out.append(alt)
+                continue
+            if r is not None and r[1].cost < 0.6:
+                r[0].in_seat = "tray"
+                out.append(r[0])
+        for cl in self._cluster(block, cams, lambda d: onfix.BLOCK_TOP + 0.01, radius=0.04):
+            try:
+                r = self._fit_seated(cams, cl, fixture)
+            except Exception as exc:  # noqa: BLE001
+                self.notes.append(f"seat fit failed: {exc!r}")
+                r = None
+            if r is not None:
+                out.append(r)
+        return out
+
+    def _fit_seated(self, cams, cl: list[Det], fixture) -> PartEstimate | None:
+        prob = {}
+        for d in cl:
+            for k, v in d.kind_prob.items():
+                prob[k] = prob.get(k, 0.0) + v * d.area * VIEW_WEIGHT[d.cam]
+        top = np.mean([cams[d.cam].to_plane(d.centroid[None], onfix.BLOCK_TOP + 0.01)[0][:2] for d in cl], axis=0)
+        lxy = onfix.to_local(fixture, top)
+        views = [d for d in cl if d.cam == "wrist"] or list(cl)
+        best = None
+        for seat in onfix.SEATS:
+            if np.linalg.norm(lxy - np.array(seat.xy)) > 0.045:
+                continue
+            for pid, p in KIT.items():
+                if not onfix.fits_seat(pid, seat) or prob.get(p.kind, 0.0) < 0.2 * sum(prob.values()):
+                    continue
+                h = Hyp(pid, "standing" if p.kind == "bolt" else "lying", np.zeros(3), base=seat.seat_id)
+
+                def cost(prm, h=h):
+                    h.params = prm
+                    pose = h.pose(fixture)
+                    if pose is None:
+                        return 1.0
+                    pcs = onfix.pieces_at(h.part, *pose)
+                    return sum(VIEW_WEIGHT[d.cam] * iou_cost(cams[d.cam], d, pcs) for d in views) / \
+                        sum(VIEW_WEIGHT[d.cam] for d in views)
+
+                s0 = np.zeros(3)
+                steps = np.array([0.002, 0.002, math.radians(10)])
+                r = minimize(cost, s0, method="Nelder-Mead",
+                             options=dict(initial_simplex=[s0] + [s0 + np.eye(3)[i] * steps[i] for i in range(3)],
+                                          xatol=1e-4, fatol=1e-4, maxiter=60))
+                h.params, h.cost = r.x, float(r.fun)
+                if np.hypot(*r.x[:2]) > 0.015:
+                    continue
+                if best is None or h.cost < best.cost:
+                    best = h
+        if best is None or best.cost > 0.6:
+            return None
+        pos, quat = best.pose(fixture)
+        est = PartEstimate(part=best.part, pos=np.asarray(pos, float), quat=np.asarray(quat, float),
+                           start=best.start, conf=float(np.clip(1.0 - best.cost, 0, 1)), in_seat=best.base)
+        est.views = sorted({d.cam for d in cl})
+        return est
 
     @staticmethod
     def _wrist_would_see(cam: Camera, cl: list, labels: dict, margin: int = 15) -> bool:
@@ -283,7 +476,7 @@ class SceneEstimator:
             return None
 
     def _fit_cluster(self, cams, cl: list[Det], fixture, part_ids=None, prior: PartEstimate | None = None,
-                     use_clipped: bool = False):
+                     use_clipped: bool = False, base: str = "table"):
         """-> (PartEstimate, best Hyp, located by the wrist view) or None. `part_ids` restricts the identity;
         `prior` adds its own pose as a seed (refine)."""
         prob = {}
@@ -295,12 +488,15 @@ class SceneEstimator:
         anchor = next((d for d in cl if ok_w(d)), None)
         if anchor is None:
             anchor = next((d for d in cl if d.cam == "right"), None) or cl[0]
-        z = _KIND_Z[kind]
+        z = _KIND_Z[kind] + (onfix.TRAY_FLOOR if base == "tray" else 0.0)
         xy0 = cams[anchor.cam].to_plane(anchor.centroid[None], z)[0][:2]
         yaw0 = _pca_yaw(cams[anchor.cam], anchor, z)
         # views used for position: the exact wrist view when it sees the part whole; otherwise calibrated sides
         pos_views = ([d for d in cl if ok_w(d)] or [d for d in cl if d.cam != "wrist"] or list(cl))
-        shape_views = [d for d in cl if d not in pos_views]
+        shape_views = [d for d in cl if all(d is not p for p in pos_views)]
+        if any(d.cam == "wrist" for d in pos_views):
+            # the exact wrist view sees it whole: a small or clipped side blob must not decide identity or size
+            shape_views = [d for d in shape_views if d.area >= 150 and not d.clipped]
 
         def cost_fn(h: Hyp, params) -> float:
             h.params = params
@@ -321,6 +517,8 @@ class SceneEstimator:
                 continue
             starts = {"bolt": ("lying", "standing", "leaning"), "nut": ("lying", "on_edge"), "washer": ("lying",)}[kind]
             for st in starts:
+                if st == "leaning" and base == "tray":
+                    continue
                 if st == "leaning":
                     # only near the lean face
                     c0, s0 = math.cos(fixture[2]), math.sin(fixture[2])
@@ -346,7 +544,7 @@ class SceneEstimator:
                     py = prior_yaw - (math.pi / 2 if st == "on_edge" and prior.start != "on_edge" else 0.0)
                     seeds = seeds + [np.array([*xy0, py])]
                 for s in seeds:
-                    h = Hyp(pid, st, s.copy())
+                    h = Hyp(pid, st, s.copy(), base=base)
                     f = lambda prm, h=h: cost_fn(h, prm)
                     simplex = [s] + [s + np.eye(len(s))[i] * steps[i] for i in range(len(s))]
                     r = minimize(f, s, method="Nelder-Mead",
@@ -362,6 +560,11 @@ class SceneEstimator:
                 sc = sum(VIEW_WEIGHT[d.cam] * iou_cost(cams[d.cam], d, pcs, shift=True) for d in shape_views)
                 sc /= sum(VIEW_WEIGHT[d.cam] for d in shape_views)
                 h.cost = 0.6 * h.cost + 0.4 * sc
+        if prior is not None:
+            # refine: the start state rarely changes between looks; a different one must fit clearly better
+            for h in cands:
+                if h.start != prior.start:
+                    h.cost += START_CHANGE_PENALTY
         cands.sort(key=lambda h: h.cost)
         best = cands[0]
         pos, quat = best.pose(fixture)
@@ -369,6 +572,7 @@ class SceneEstimator:
         conf = float(np.clip(1.0 - best.cost, 0, 1) * np.clip(0.5 + 5 * margin, 0, 1))
         est = PartEstimate(part=best.part, pos=np.asarray(pos, float), quat=np.asarray(quat, float),
                            start=best.start, conf=conf)
+        est.views = sorted({d.cam for d in cl})
         return est, best, any(d.cam == "wrist" for d in pos_views)
 
 
@@ -405,7 +609,9 @@ class SceneEstimator:
             return out
         dets: dict = {}
         near = min(float(np.linalg.norm(cams["wrist"].t - prior.parts[i].pos)) for i in idx)
-        self._refine_segment(images, ("wrist",), dets, 0.5 if near < 0.35 else 1.0)
+        # nuts need their hex outline sharp for the yaw: full resolution; other parts at half resolution up close
+        nut = any(KIT[prior.parts[i].part].kind == "nut" for i in idx)
+        self._refine_segment(images, ("wrist",), dets, 0.5 if (near < 0.35 and not nut) else 1.0)
         results = {i: self._refine_one(cams, dets, prior.parts[i], fixture, radius) for i in idx}
         pending = [i for i in idx if results[i] is None or results[i][1] > 0.3]
         if pending and all(c in images for c in ("left", "right")):
@@ -497,13 +703,13 @@ def refine(images: dict, proprio: dict, prior: SceneEstimate, focus=None) -> Sce
 
 
 def estimate_scene(images: dict, goal: dict | None = None, proprio: dict | None = None,
-                   expect: list[str] | None = None) -> SceneEstimate:
+                   expect: list[str] | None = None, prior: SceneEstimate | None = None) -> SceneEstimate:
     """Never raises: on a failure of the whole pipeline it returns the nominal fixture pose and no parts."""
     global _DEFAULT
     try:
         if _DEFAULT is None:
             _DEFAULT = SceneEstimator()
-        return _DEFAULT.estimate(images, goal, proprio, expect)
+        return _DEFAULT.estimate(images, goal, proprio, expect, prior)
     except Exception as exc:  # noqa: BLE001
         import traceback
         traceback.print_exc()

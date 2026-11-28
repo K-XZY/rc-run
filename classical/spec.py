@@ -63,6 +63,7 @@ class PartEstimate:
     start: str = "lying"      # lying | standing | leaning | on_edge  (the engine's START_POSES names)
     conf: float = 1.0
     in_seat: str = ""         # a fixture seat it already sits in, if seen there
+    views: list = field(default_factory=list)  # cameras whose detections support it, e.g. ["wrist", "left"]
 
 
 @dataclass
