@@ -58,6 +58,54 @@ def _match_scene(prior, new):
     return out
 
 
+def _reset_grasp_yaw(root, part: str, depth: int = 6) -> int:
+    """Clear the cached grasp yaw (`_yaw`) of every pick skill working on `part` inside the expert, so the descent
+    re-chooses it from the refined pose. Returns how many were reset."""
+    seen, n, stack = set(), 0, [(root, 0)]
+    while stack:
+        o, dpt = stack.pop()
+        if id(o) in seen or dpt > depth:
+            continue
+        seen.add(id(o))
+        if isinstance(o, (list, tuple)):
+            stack += [(x, dpt + 1) for x in o]
+            continue
+        if isinstance(o, dict):
+            stack += [(x, dpt + 1) for x in o.values()]
+            continue
+        d = getattr(o, "__dict__", None)
+        if d is None or type(o).__module__.startswith(("mujoco", "numpy", "rc_engine")):
+            continue
+        if "_yaw" in d and d.get("name") == part and d["_yaw"] is not None:
+            o._yaw = None
+            n += 1
+        stack += [(v, dpt + 1) for k, v in d.items() if not k.startswith("__")]
+    return n
+
+
+def _quat_mul_wxyz(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return np.array([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                     w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2])
+
+
+def _heading_delta(q_from, q_to):
+    """Turn about the world vertical that best takes q_from's heading to q_to's (rad), from the body axis with the
+    larger horizontal projection; None when both axes are near vertical."""
+    import mujoco
+    Ra, Rb = np.zeros(9), np.zeros(9)
+    mujoco.mju_quat2Mat(Ra, np.asarray(q_from, float))
+    mujoco.mju_quat2Mat(Rb, np.asarray(q_to, float))
+    Ra, Rb = Ra.reshape(3, 3), Rb.reshape(3, 3)
+    k = int(np.argmax([np.linalg.norm(Ra[:2, i]) for i in range(2)]))
+    a, b = Ra[:2, k], Rb[:2, k]
+    if np.linalg.norm(a) < 0.3 or np.linalg.norm(b) < 0.3:
+        return None
+    d = np.arctan2(b[1], b[0]) - np.arctan2(a[1], a[0])
+    return float((d + np.pi) % (2 * np.pi) - np.pi)
+
+
 def copy_scene_one(scene, j, part):
     import copy
     out = copy.deepcopy(scene)
@@ -77,23 +125,75 @@ class ClassicalPolicy:
     GRIP_EMPTY = 0.10    # measured opening below this with the hand commanded closed: closed on nothing
     GRIP_CALLS = 2       # consecutive calls with a gripper mismatch -> re-perceive and rebuild the expert
     MAX_RESYNC = 6
+    UNWIND_ERR = 0.03    # rad: real arm this far from the twin's (contact) -> pull the target back first
     PERCEPTION_BUDGET_S = 30.0   # cumulative /act seconds after which no more perception runs (the 60 s budget
                                  # ends the repetition; the twin + expert alone cost ~0.1 s per call)
     DONE_WAIT = 24       # steps after the twin's success before a still-running episode counts as failed
     # Look pose (perception worker): palm 0.56 m over (0.70, -0.20) world, pointing down; the wrist camera sees
     # the whole spawn area there, unlike at HOME where the open gripper hides the lower 40% of its view.
     LOOK_Q = np.array([-3.1783, -1.6369, -1.8017, -1.2738, 1.5708, 0.3560])
-    LOOK_VMAX = 0.04     # rad per step toward the look pose
-    LOOK_SETTLE = 4      # held steps at the look pose before its images are used
-    REFINE_PHASES = (":pick:descend",)
-    REFINE_MAX_JUMP = 0.03   # m: a refine moving a part farther than this is not trusted
+    LOOK_VMAX = 0.05     # rad per step toward the look pose (the per-step clamp)
+    LOOK_SETTLE = 1      # held steps at the look pose (its images are posed by FK on the measured joints)
+    # grasp descents: the pick skill's, and the reorient skill's (standing bolts, nuts, washers are picked there)
+    REFINE_PHASES = (":pick:descend", "reorient:descend", ":repick:descend")
+    DESCENT_REFINE2 = 10      # descent steps before the second refine (refine_twice)
+    REFINE_MAX_JUMP = 0.03   # m: a refine moving a part farther than this needs conf >= 0.6 ...
+    REFINE_MAX_JUMP_CONF = 0.08   # ... and never farther than this
     REFINE_MIN_CONF = 0.5
+    REFINE_XY_ONLY = 0.003   # m: below this jump a refine shifts the twin part in xy only
+    # Gripper dwell. The real Robotiq moves about 0.04 of its range per step (the real dataset), the simulated one
+    # 0.09-0.13, and the expert's grip phases end on the TWIN's hand. The first arm move after a grip phase (the
+    # lift after a close, the retreat after a release) therefore waits, at a chunk boundary, until the MEASURED
+    # hand has caught up with the twin's (within DWELL_TOL) or has stopped moving (DWELL_STILL over one hold).
+    # It runs only on the real arm (perception's step-0 detector, or a measured hand at step 0 that does not read
+    # like the twin's open hand), so the simulated episodes keep their chunk boundaries and actions unchanged
+    # (an earlier chunk end moves the descent refine's image by a step).
+    DWELL = True
+    DWELL_FORCE = False  # offline A/B only: the dwell in simulation too (with an emulated slow hand)
+    DWELL_START_DIFF = 0.05   # |measured - twin| opening at step 0 that marks a hand unlike the simulated one
+    DWELL_TOL = 0.01     # |measured - twin| opening: the real hand is where the twin's is
+    DWELL_STILL = 0.006  # change of the measured opening over one hold: the real hand has stopped
+    DWELL_HOLD = 2       # held steps per check
+    DWELL_MAX = 30       # held steps at most per dwell (1.5 s)
+    DWELL_MOVE = 1e-4    # rad: an action that moves the arm
+    GRIP_PHASES = ("close", "release", "open", "grip")   # last name of a gripper phase (also "*_close")
+    # Twin force governor. The twin measures the TCP force of every step it plans (the engine's SafetyMeter, the
+    # quantity the real arm stops on at 150 N). When a planned step pushes harder than FORCE_CAP, the next
+    # FORCE_HOLD steps bring the joint target back toward the arm instead of pressing on (the expert's push and
+    # descend phases have run 0.08-0.11 rad into the fixture, 517 N, bolt_and_nut seed 25). Real arm only
+    # (FORCE_GOV_SIM for offline A/Bs): on the public tasks in simulation only failing episodes go that high.
+    FORCE_GOV = True
+    FORCE_GOV_SIM = False
+    FORCE_CAP = 100.0    # N, a twin step's mean TCP force
+    FORCE_HOLD = 4       # pull-back steps after a step over the cap
+    START_SYNC_ERR = 0.005   # rad: a first measured arm this far from the twin's HOME restarts the twin there
+    # Tray drops on the real arm: the hover and drop point this far from the block (scripted.skills_tray
+    # TRAY_BLOCK_CLEAR for bolts, TRAY_BLOCK_CLEAR_FLAT for washers and nuts), so the opened fingers' upper links
+    # stay off the block's top edge. Real arm only; in simulation the module's own values are kept.
+    REAL_TRAY_BLOCK_CLEAR = 0.02
+    REAL_TRAY_BLOCK_CLEAR_FLAT = 0.035
 
     def __init__(self, chunk: int = 16, verbose: bool = False, resync: str = "perc", look: bool = True,
-                 hover_refine: bool = True):
+                 hover_refine: bool = True, refine_twice: bool = True, reyaw: bool = False,
+                 speed: float = 0.0, crosscheck: bool = True, unwind: bool = True, bolt_drop: float = 0.0,
+                 descent: float = 0.0):
         self.chunk = int(chunk)
         self.use_look = bool(look)
         self.use_hover_refine = bool(hover_refine)
+        self.refine_twice = bool(refine_twice)
+        self.reyaw = bool(reyaw)
+        self.crosscheck = bool(crosscheck)
+        self.unwind = bool(unwind)          # pull a commanded target that ran ahead of a blocked arm back
+        if descent > 0:                     # grasp descents' speed factor (speed.apply_descent)
+            import speed as _speed
+            _speed.apply_descent(scale=float(descent))
+        if bolt_drop > 0:                   # release a bolt this far above its seat (InsertBolt)
+            import scripted.skills_fixture as _sf
+            _sf.BOLT_RELEASE_ABOVE = float(bolt_drop)  # check the parse against the goal views (goalcheck.check_and_fix)
+        self.speed = float(speed)          # 0: the expert's own speeds; else the transit speed factor (speed.py)
+        if self.speed > 0:
+            import speed as _speed
+            _speed.apply(vscale=self.speed)
         self.resync_mode = resync   # perc | gt (privileged re-perception, eval only) | off
         self.verbose = verbose
         self._oracle = None
@@ -120,8 +220,23 @@ class ClassicalPolicy:
         self.look_held = 0
         self.look_steps = 0
         self.refined: dict[str, int] = {}
+        self.descend_steps: dict[str, int] = {}
         self.pending_refine: str | None = None
         self.refines: list[dict] = []
+        self.unwinds = 0
+        self.real = False
+        self._deferred = None       # (dq, g, expert): the first move after a grip phase, held for the real hand
+        self._dwell_on = None       # decided at the first call with a twin: real mode or an unlike hand
+        self.dwell_unlike = None
+        self.start_synced = None
+        self._fgov_on = None
+        self._twin_f = 0.0
+        self._fgov_left = 0
+        self.force_holds = 0
+        self._grip_seen = False
+        self._dwell_prev = None
+        self._dwell_steps = 0
+        self.dwells: list[dict] = []
 
     def attach_oracle(self, real_sim, noise=None):
         """Privileged: the next episode's twin is a copy of `real_sim`'s start (plus `noise`). Offline eval only."""
@@ -192,7 +307,26 @@ class ClassicalPolicy:
         except Exception as exc:
             spec = None
             self.diag.append({"parse_error": f"{type(exc).__name__}: {exc}"[:160]})
+        if getattr(self, "real", False):
+            if spec is None:
+                raise RuntimeError("no parse on the real arm")
+            return spec
         if spec is not None and spec.goals:
+            if images and goal and self.crosscheck:
+                # a confident but wrong parse of a new phrasing: the goal views (which parts end where) repair it
+                # when a one-edit change explains them clearly better (0/382 false repairs on recorded episodes)
+                try:
+                    from classical import goalcheck
+                    spec2, chk, _ev = goalcheck.check_and_fix(spec, scene, images, goal)
+                    if spec2 is not None and spec2.goals and len(spec2.goals) == len(spec.goals) \
+                            and len(set(g.part for g in spec2.goals)) == len(spec2.goals):
+                        changed = [(g.part, g.seat, g.on, g.pose) for g in spec2.goals] != \
+                                  [(g.part, g.seat, g.on, g.pose) for g in spec.goals]
+                        self.diag.append({"crosscheck": round(float(getattr(chk, "score", 0.0)), 3),
+                                          "changed": changed})
+                        return spec2
+                except Exception as exc:
+                    self.diag.append({"crosscheck_error": f"{type(exc).__name__}: {exc}"[:160]})
             return spec
         if images and goal:
             try:
@@ -219,6 +353,15 @@ class ClassicalPolicy:
             self.home_images, self.goal_images = images, goal
             t1 = time.time()
             self.scene = self.perceive(images, goal, env["proprio"], None)
+            self.scene0 = self.scene
+            # real arm (perception's sim/real detector, decided once at step 0): the goal views are photos taken
+            # at another time, so the goal-view check and fallback stay off; the parser alone sets the task
+            self.real = bool(getattr(self.scene, "real", False))
+            self._tray_clear(self.real)
+            if self.real:
+                self.crosscheck = False
+                self.diag.append({"real": True})
+                self._real_sizes(env.get("task_id", ""))
             t2 = time.time()
             self.spec = self.parse(env.get("instruction", ""), self.scene, images, goal)
             t3 = time.time()
@@ -229,8 +372,41 @@ class ClassicalPolicy:
         from scripted import make_expert
         from governor import Governor
         self.expert = make_expert(self.twin.sim)
-        self.gov = Governor(self.twin.env.model)
+        self.gov = Governor(self.twin.env.model, speed_max=0.52 if self.speed > 0 else 0.45)
         self.t_build = time.time() - t0
+
+    # The real-arm final runs the two public tasks only; their part sizes are public (the task files). On the real
+    # arm a part is often seen by one tripod only, so its size is the weakest estimate: sizes come from here instead.
+    _REAL_KITS = {"bolt_to_tray": {"bolt": ["bolt_m30x100"], "washer": ["washer_m33"]},
+                  "bolt_and_nut_to_fixture": {"bolt": ["bolt_m16x50", "bolt_m24x70"], "nut": ["nut_m30"]}}
+
+    def _real_sizes(self, task_id: str):
+        kits = self._REAL_KITS.get(str(task_id))
+        if not kits:
+            return
+        by_kind: dict[str, list] = {}
+        for pe in self.scene.parts:
+            by_kind.setdefault(pe.part.split("_")[0], []).append(pe)
+        changed = []
+        for kind, parts in by_kind.items():
+            want = kits.get(kind)
+            if not want:
+                continue
+            if len(want) == 1:
+                for pe in parts:
+                    if pe.part != want[0]:
+                        changed.append((pe.part, want[0]))
+                        pe.part = want[0]
+            elif len(parts) == len(want):   # two bolts: the perceived sizes keep their order
+                from classical.kit_tables import PARTS
+                size = lambda k: float(PARTS.get(k, {}).get("m", 0.0))
+                ranked = sorted(parts, key=lambda pe: (size(pe.part), pe.part))
+                for pe, k in zip(ranked, sorted(want, key=size)):
+                    if pe.part != k:
+                        changed.append((pe.part, k))
+                        pe.part = k
+        if changed:
+            self.diag.append({"real_sizes": changed})
 
     # ------------------------------------------------------------------ twin build with fallbacks
     _SEAT_PART = {"bore_m16": "bolt_m16x50", "bore_m24": "bolt_m24x70", "bore_m30": "bolt_m30x100",
@@ -349,7 +525,11 @@ class ClassicalPolicy:
                     dd = float(np.linalg.norm(np.asarray(h.pos[:2]) - np.asarray(pe.pos[:2])))
                     if dd < bd:
                         best, bd = h, dd
-                if best is not None and best.part != pe.part:
+                # ...unless step 0 never had the part in the wrist view and the look has (a ~10 px washer at HOME
+                # is read as a nut or the wrong size; the wrist at the look sees it whole)
+                home_wrist = "wrist" in (getattr(best, "views", None) or ["wrist"]) if best is not None else True
+                look_wrist = "wrist" in (getattr(pe, "views", None) or [])
+                if best is not None and best.part != pe.part and (home_wrist or not look_wrist):
                     self.diag.append({"look_relabel": [pe.part, best.part]})
                     pe.part = best.part
             # a part the step-0 estimate did not have (no same-kind part within 5 cm) needs a confident look
@@ -385,7 +565,7 @@ class ClassicalPolicy:
             tw.sim.obs = tw.env._obs()
             self.twin, self.scene, self.spec = tw, scene, spec
             from governor import Governor
-            self.gov = Governor(self.twin.env.model)
+            self.gov = Governor(self.twin.env.model, speed_max=0.52 if self.speed > 0 else 0.45)
         from scripted import make_expert
         self.expert = make_expert(self.twin.sim)
         self.look_state = "done"
@@ -415,10 +595,31 @@ class ClassicalPolicy:
         jump = float(np.linalg.norm(np.asarray(pe.pos[:2]) - np.asarray(pp.pos[:2])))
         rec = {"step": step, "part": name, "conf": round(float(getattr(pe, "conf", 1.0)), 2),
                "jump_mm": round(jump * 1000, 1), "s": round(time.time() - t0, 3)}
-        if getattr(pe, "conf", 1.0) >= self.REFINE_MIN_CONF and jump <= self.REFINE_MAX_JUMP:
+        conf = float(getattr(pe, "conf", 1.0))
+        # a contact-rich move (a push, a topple) can leave the part far from the twin's belief: a large jump is
+        # taken from a confident fit (tg007 s13: the refine saw the pushed bolt 58 mm away at conf 0.65)
+        if conf >= self.REFINE_MIN_CONF and (jump <= self.REFINE_MAX_JUMP
+                                              or (jump <= self.REFINE_MAX_JUMP_CONF and conf >= 0.6)):
+            if jump < self.REFINE_XY_ONLY:
+                # a small correction moves the part in xy only and keeps the twin's settled height and orientation:
+                # re-posing a nut on its edge or a standing bolt from the fit rocked it in the twin, whose pick check
+                # then failed and re-picked with an open hand while the real part was held (tg028 s10)
+                import copy as _copy
+                pe = _copy.copy(pe)
+                pe.pos = np.array([float(pe.pos[0]), float(pe.pos[1]), float(pp.pos[2])])
+                dyaw = _heading_delta(pp.quat, pe.quat)
+                if dyaw is not None and abs(dyaw) < np.radians(15):   # small turn about the vertical, tilt kept
+                    pe.quat = _quat_mul_wxyz(np.array([np.cos(dyaw / 2), 0.0, 0.0, np.sin(dyaw / 2)]),
+                                             np.asarray(pp.quat, float))
+                    rec["dyaw_deg"] = round(float(np.degrees(dyaw)), 2)
+                else:
+                    pe.quat = np.asarray(pp.quat, float)
+                rec["xy_only"] = True
             only = copy_scene_one(prior, j, pe)
             self.twin.apply_scene(only, skip=set(self.twin.scene_names) - {name})
             rec["applied"] = True
+            if self.reyaw:   # the pick fixed its grasp yaw at the hover, from the pose before this refine
+                rec["reyaw"] = _reset_grasp_yaw(self.expert, name)
         self.refines.append(rec)
 
     # ------------------------------------------------------------------ act
@@ -468,6 +669,26 @@ class ClassicalPolicy:
                 self.cache[key] = hold
                 return hold
         pro = env["proprio"]
+        if self._dwell_on is None:   # decided once, at the first call with a twin (step 0 unless the build failed)
+            # The twin is built with its arm at HOME and its joint target there; the real arm's target starts where
+            # the real arm stands. A real start off HOME (the real dataset has starts up to 0.18-0.58 rad off it)
+            # would leave the two targets apart for the whole episode (every chunk lands that far off), and the
+            # unwind would push the real arm further away. Start the twin's arm and target at the measured joints.
+            jp0 = np.asarray(pro["joint_pos"], float)
+            e0 = self.twin.arm_error(jp0)
+            if e0 > self.START_SYNC_ERR:
+                self.twin.sync_arm(jp0, np.zeros(6))
+                self.twin.env.target = jp0.copy()
+                self.twin.env.q_cmd = jp0.copy()
+                self.start_synced = round(float(e0), 4)
+                self.diag.append({"step": step, "start_sync": self.start_synced})
+            g0 = float(pro["gripper"])
+            self.dwell_unlike = abs(g0 - float(self.twin.sim.obs.gripper)) > self.DWELL_START_DIFF
+            self._dwell_on = bool(self.DWELL and (self.DWELL_FORCE or self.real or self.dwell_unlike))
+            self._fgov_on = bool(self.FORCE_GOV and (self.real or self.FORCE_GOV_SIM))
+            if self._dwell_on:
+                self.diag.append({"step": step, "dwell_on": {"real": bool(self.real), "unlike": self.dwell_unlike,
+                                                             "g_real": round(g0, 3)}})
         jp = np.asarray(pro["joint_pos"], float)
         err = self.twin.arm_error(jp)
         d = {"step": step, "arm_err": round(err, 5), "grip_real": round(float(pro["gripper"]), 4),
@@ -475,6 +696,23 @@ class ClassicalPolicy:
         if err > 0.01:  # the twin drifted from the real arm: snap the arm (parts keep their twin poses)
             self.twin.sync_arm(jp, pro["joint_vel"])
             d["synced"] = True
+        # Unwind: the real arm is held back by contact the twin does not have, so the commanded target has run
+        # ahead of it. When the contact gives, the servo would snap the arm to the target (a 0.62 m/s flange stop
+        # in a push). Bring the target back to the measured arm before the expert goes on.
+        lead = np.asarray(self.twin.env.target, float)[:6] - jp
+        if self.unwind and err > self.UNWIND_ERR and np.abs(lead).max() > self.UNWIND_ERR:
+            acts = []
+            for _ in range(4):
+                lead = np.asarray(self.twin.env.target, float)[:6] - np.asarray(self.twin.env.data.qpos[:6], float)
+                if np.abs(lead).max() < 0.01:
+                    break
+                dq = np.clip(-lead, -0.04, 0.04)
+                self.twin.step(dq, self.last_g)
+                acts.append({"type": "joint_delta", "values": [float(v) for v in dq], "gripper": float(self.last_g)})
+            if acts:
+                self.unwinds = getattr(self, "unwinds", 0) + 1
+                d["unwind"] = round(float(np.abs(jp - np.asarray(self.twin.env.target, float)[:6]).max()), 4)
+                return self._reply(key, d, acts, "unwind")
         g_real, g_twin = float(pro["gripper"]), float(self.twin.sim.obs.gripper)
         # A mismatch is only one hand empty (closed on nothing, ~0.073) while the other holds something. Both
         # holding at different widths (another grasp of the same part) is not a reason to re-plan.
@@ -513,26 +751,59 @@ class ClassicalPolicy:
         actions = []
         n = self.chunk
         from scripted.core import guard_dq
+        g_meas = float(pro["gripper"])
+        pending = None
+        if self._deferred is not None:   # the move held back at the end of the last chunk (gripper dwell)
+            if self._deferred[2] is not self.expert:   # the expert was rebuilt since: its move is stale
+                self._deferred = None
+            else:
+                hold = self._dwell_hold(g_meas, step)
+                if hold:
+                    return self._reply(key, d, hold, "dwell")
+                pending, self._deferred = self._deferred[:2], None
         for _ in range(n):
-            if self.expert.done:
-                self.done = True
-                break
-            try:
-                dq, g = self.expert.act(self.twin.sim)
-            except Exception as exc:  # an expert bug must not stall the episode: rebuild it from the twin state
-                import traceback
-                traceback.print_exc()
-                self.diag.append({"step": step, "expert_error": f"{type(exc).__name__}: {exc}"[:160]})
-                self.expert_errors = getattr(self, "expert_errors", 0) + 1
-                if self.expert_errors > 5:
+            if pending is not None:
+                (dq, g), pending = pending, None
+            else:
+                if self.expert.done:
+                    self.done = True
                     break
-                from scripted import make_expert
-                self.expert = make_expert(self.twin.sim)
-                continue
+                try:
+                    dq, g = self.expert.act(self.twin.sim)
+                except Exception as exc:  # an expert bug must not stall the episode: rebuild it from the twin state
+                    import traceback
+                    traceback.print_exc()
+                    self.diag.append({"step": step, "expert_error": f"{type(exc).__name__}: {exc}"[:160]})
+                    self.expert_errors = getattr(self, "expert_errors", 0) + 1
+                    if self.expert_errors > 5:
+                        break
+                    from scripted import make_expert
+                    self.expert = make_expert(self.twin.sim)
+                    continue
+                ph = str(getattr(self.expert, "phase", ""))
+                last = ph.rsplit(":", 1)[-1]
+                if last in self.GRIP_PHASES or last.endswith("_close"):
+                    self._grip_seen = True
+                elif self._dwell_on and self._grip_seen and float(np.max(np.abs(dq))) > self.DWELL_MOVE:
+                    # the first arm move after a grip phase: it waits for the measured hand at a chunk boundary
+                    self._grip_seen = False
+                    if actions:
+                        self._deferred = (dq, g, self.expert)
+                        break
+                    hold = self._dwell_hold(g_meas, step)
+                    if hold:
+                        self._deferred = (dq, g, self.expert)
+                        return self._reply(key, d, hold, "dwell")
             ph = str(getattr(self.expert, "phase", ""))
-            if self.use_hover_refine and any(t in ph for t in self.REFINE_PHASES) and actions:
+            if (self.use_hover_refine and any(t in ph for t in self.REFINE_PHASES) and actions
+                    and self._goal_part_of_phase(ph) not in self.twin.held_parts()):
                 part = self._goal_part_of_phase(ph)
-                if part and self.refined.get(part, 0) < 1:
+                self.descend_steps[part] = self.descend_steps.get(part, 0) + 1
+                # refine 1: at the start of the descent (12-30 cm over the part); refine 2 (flag): DESCENT_REFINE2
+                # steps later, closer, while the part is still clear of the fingers
+                second = (self.refine_twice and self.refined.get(part, 0) == 1
+                          and self.descend_steps[part] == self.DESCENT_REFINE2)
+                if part and (self.refined.get(part, 0) < 1 or second):
                     # end the chunk here; the next call refines this part from the wrist view, then goes on
                     self.refined[part] = self.refined.get(part, 0) + 1
                     self.pending_refine = part
@@ -548,7 +819,17 @@ class ClassicalPolicy:
             dq, _info = self.gov.limit(np.asarray(self.twin.env.target, float)[:6], dq)
             dq = np.clip(dq, -MAX_DQ, MAX_DQ)
             g = float(np.clip(g, 0.0, 1.0))
-            self.twin.step(dq, g)
+            if self._fgov_on:
+                if self._twin_f > self.FORCE_CAP:
+                    self._fgov_left = self.FORCE_HOLD
+                    self.force_holds += 1
+                if self._fgov_left > 0:   # the last planned step pressed too hard: bring the target back to the arm
+                    self._fgov_left -= 1
+                    lead = np.asarray(self.twin.env.target, float)[:6] - np.asarray(self.twin.env.data.qpos[:6], float)
+                    dq = np.clip(-0.5 * lead, -0.04, 0.04)
+                self._twin_f = self._twin_step_force(dq, g)
+            else:
+                self.twin.step(dq, g)
             self.last_g = g
             actions.append({"type": "joint_delta", "values": [float(v) for v in dq], "gripper": g})
         if not actions:  # parked: hold still (a full chunk, so idle calls stay few)
@@ -557,6 +838,52 @@ class ClassicalPolicy:
             for _ in range(7):
                 self.twin.step(np.zeros(6), 1.0)
         return self._reply(key, d, actions, str(getattr(self.expert, "phase", "")))
+
+    def _tray_clear(self, real: bool) -> None:
+        """Real arm: tray drops keep REAL_TRAY_BLOCK_CLEAR(_FLAT) from the block; otherwise the module's own values."""
+        import scripted.skills_tray as _st
+        names = ("TRAY_BLOCK_CLEAR", "TRAY_BLOCK_CLEAR_FLAT")
+        if not all(hasattr(_st, n) for n in names):
+            return
+        if not hasattr(ClassicalPolicy, "_tray_clear_default"):
+            ClassicalPolicy._tray_clear_default = {n: float(getattr(_st, n)) for n in names}
+        for n in names:
+            setattr(_st, n, float(getattr(self, "REAL_" + n)) if real else ClassicalPolicy._tray_clear_default[n])
+
+    def _twin_step_force(self, dq, g) -> float:
+        """Step the twin and return that step's mean TCP force (N); the twin's running peaks are kept."""
+        env = self.twin.env
+        peaks = getattr(env, "safety_peaks", None)
+        if not isinstance(peaks, dict) or "tcp_force_n" not in peaks:
+            self.twin.step(dq, g)
+            return 0.0
+        saved = dict(peaks)
+        env.safety_peaks = dict.fromkeys(saved, 0.0)
+        try:
+            self.twin.step(dq, g)
+        finally:
+            f = float(env.safety_peaks.get("tcp_force_n", 0.0))
+            env.safety_peaks = {k: max(saved[k], env.safety_peaks.get(k, 0.0)) for k in saved}
+        return f
+
+    def _dwell_hold(self, g_meas: float, step: int):
+        """Hold steps while the measured hand is still on its way to the twin's opening; None: go on."""
+        g_twin = float(self.twin.sim.obs.gripper)
+        caught = abs(g_meas - g_twin) < self.DWELL_TOL
+        still = self._dwell_prev is not None and abs(g_meas - self._dwell_prev) < self.DWELL_STILL
+        if caught or still or self._dwell_steps >= self.DWELL_MAX:
+            if self._dwell_steps:
+                self.dwells.append({"step": step, "held": self._dwell_steps, "g_real": round(g_meas, 3),
+                                    "g_twin": round(g_twin, 3)})
+            self._dwell_prev, self._dwell_steps = None, 0
+            return None
+        self._dwell_prev = g_meas
+        self._dwell_steps += self.DWELL_HOLD
+        acts = []
+        for _ in range(self.DWELL_HOLD):
+            self.twin.step(np.zeros(6), self.last_g)
+            acts.append({"type": "joint_delta", "values": [0.0] * 6, "gripper": float(self.last_g)})
+        return acts
 
     def _reply(self, key, d, actions, phase):
         d["phase"] = phase

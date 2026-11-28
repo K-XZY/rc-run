@@ -40,6 +40,25 @@ def _slot_xy(sim, goal) -> np.ndarray:
     return np.array(pos[:2], float)
 
 
+# The tray's back wall is the block's front face (115 mm tall). Over the slot, the opened fingers' upper links reach
+# the block's top front edge (gripper/left_follower on fixture_box_81: 40-60 N through every drop and release in
+# bolt_to_tray, impacts to 188 N; a stiffer real servo turns that into a protective stop). The hover and drop
+# point moves this far from the block, toward the tray's open front (containment is pass/fail). Bolts and flat
+# parts apart: a washer is released with the hand wide open, and the opening swings the links further out.
+TRAY_BLOCK_CLEAR = 0.0        # bolts
+TRAY_BLOCK_CLEAR_FLAT = 0.0   # washers and nuts
+
+
+def _away_from_block(tray, xy, sim=None, part: str | None = None) -> np.ndarray:
+    clear = TRAY_BLOCK_CLEAR
+    if sim is not None and part is not None and part_of(sim, part).shape != "bolt":
+        clear = TRAY_BLOCK_CLEAR_FLAT
+    if not clear:
+        return np.asarray(xy, float)
+    _long, inward = _tray_axes(tray)
+    return np.asarray(xy, float) - clear * inward[:2]
+
+
 def _tray_axes(tray):
     """World unit vectors of the tray's long side (fixture y) and toward the block (fixture +x)."""
     c, s = math.cos(tray.yaw), math.sin(tray.yaw)
@@ -417,7 +436,7 @@ def tray_phases(ex, sim, goal, prefix: str, canon_kind: str):
     depth = DROP_BOLT if bolt else DROP_FLAT
 
     def hover(s):
-        xy = _slot_xy(s, goal)
+        xy = _away_from_block(tray, _slot_xy(s, goal), s, goal.part)
         return np.array([xy[0], xy[1], tray.floor_z + h]), _tray_heading(tray)
 
     def axis(s):
@@ -438,7 +457,7 @@ def sort_phases(ex, sim, goal, prefix: str = "g0:"):
     tray = sim.env.seats["tray"]
 
     def hover(s):
-        xy = _slot_xy(s, goal)
+        xy = _away_from_block(tray, _slot_xy(s, goal), s, goal.part)
         return np.array([xy[0], xy[1], tray.floor_z + HOVER_FLAT]), _tray_heading(tray)
 
     def axis(s):
@@ -471,7 +490,7 @@ def tray_canonical(sim, goal, form: str) -> dict:
     h = HOVER_BOLT if bolt else HOVER_FLAT
 
     def hover(s):
-        xy = _slot_xy(s, goal)
+        xy = _away_from_block(tray, _slot_xy(s, goal), s, goal.part)
         return np.array([xy[0], xy[1], tray.floor_z + h]), _tray_heading(tray)
 
     return dict(kind=kind, hover=hover, axis=lambda s: (hover(s)[0], np.array([0.0, 0.0, -1.0])),

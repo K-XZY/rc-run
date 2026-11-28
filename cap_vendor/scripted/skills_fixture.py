@@ -935,6 +935,11 @@ class SeatNut(_Skill):
 
 # ------------------------------------------------------------------ bolt into bore
 
+# Height of the bolt's seat at which InsertBolt releases it (m). 0.001: held almost to its seat, so it keeps the in-hand
+# tilt; a few mm lets it drop the rest and seat itself in the bore's mouth chamfer.
+BOLT_RELEASE_ABOVE = 0.001
+
+
 class InsertBolt(_Skill):
     """A lying bolt, gripped top-down across its head (the pads' edge at the bearing face, so the shank
     can go all the way into the bore), turned head-up with a horizontal approach, lowered into its bore
@@ -1438,7 +1443,7 @@ class InsertBolt(_Skill):
         else:
             rest = self.seat.top_z - sim.env.head_sink(self.p, self.seat)
         seated_tip = rest - (self.p.under_head_x - self.p.tip_x)
-        want = seated_tip + 0.001
+        want = seated_tip + BOLT_RELEASE_ABOVE
         room = _pad_low_z(sim) - (self.seat.top_z + TOP_CLEAR)
         return self._tip_target(sim, max(want, pts["tip"][2] - room))
 

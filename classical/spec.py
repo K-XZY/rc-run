@@ -73,3 +73,4 @@ class SceneEstimate:
     parts: list[PartEstimate]  # every part seen on the table or fixture, clutter included
     cameras: dict = field(default_factory=dict)  # optional: refined side-camera extrinsics {name: (pos, quat)}
     seconds: float = 0.0
+    real: bool = False        # frames from the real cell (perception's sim-vs-real detector at step 0)

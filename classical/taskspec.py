@@ -467,7 +467,11 @@ def find_part_mentions(text: str, masked: list[tuple[int, int]]) -> list[Mention
                 st = _state_word(pm.group("st"), pm.group("tail") or "")
                 if st:
                     m.state = st
-                    m.state_rel = bool(pm.group("rel")) or st in ("leaning",) or "against" in pm.group(0)
+                    m.state_rel = (bool(pm.group("rel")) or st in ("leaning",) or "against" in pm.group(0)
+                                   or (st == "standing" and "head" not in pm.group(0)
+                                       and re.search(r"\b(?:up|upright)\b", pm.group(0)) is not None
+                                       and (m.kind is None or re.search(r"\b(?:onto|on to|over|on|around|to|down)\s*$",
+                                                                        text[:m.start]) is not None)))
                     if m.state_rel:
                         end += pm.end()
                         continue
@@ -507,6 +511,11 @@ _SEAT_POST_CANON = re.compile(
 _SEAT_POST_OWNER = re.compile(
     r"^\s*(?:that |which )?(?:matches|fits|suits|takes|is made for|was made for|made for|meant for|designed for|"
     r"intended for|sized for|for|of)\s+(?=(?:the|a|an)\b)")
+_SEAT_POST_SIZE = re.compile(
+    r"^\s*(?:that is |which is |,\s*)?(?:(?:of|with) (?:the |a )?(?P<a>medium|middle|intermediate|middling|average|"
+    r"smallest|largest|biggest|small|large|big) size|(?:of|with) (?:the |a )?middle-sized\b|(?P<n>neither the (?:biggest|largest) nor the smallest|neither "
+    r"the smallest nor the (?:biggest|largest)|in the middle of the size range|between the other two(?: in size)?)|"
+    r"the (?P<b>smallest|largest|biggest|middle-sized|middle one|medium one|tiniest|widest|narrowest))\b")
 _SEAT_POST_SKIP = re.compile(
     r"^\s*(?:of the (?:3|three|2|two) |(?:in|on|of) the (?:fixture|box|block|row|line)\b|in the row|of the row|"
     r"on the fixture|in the fixture|of the fixture|in the box|on the box|of the box|on top of the fixture)")
@@ -563,6 +572,18 @@ def find_seat_mentions(text: str, masked: list[tuple[int, int]]) -> list[SeatMen
                 sm.canonical = True
                 end += pm.end()
                 continue
+            pm = _SEAT_POST_SIZE.match(rest)
+            if pm and sm.kind in ("hole", "pocket"):
+                w = pm.group("a") or pm.group("b") or ""
+                if pm.group("n") or "middle-sized" in pm.group(0) or w in ("medium", "middle", "intermediate", "middling", "average", "middle-sized",
+                                          "middle one", "medium one"):
+                    sm.note = "size:middle"
+                else:
+                    sz, _ = _size_word({"tiniest": "smallest", "widest": "largest", "narrowest": "smallest"}.get(w, w))
+                    sm.note = "size:" + sz if sz else sm.note
+                sm.generic = False
+                end += pm.end()
+                continue
             pm = _SEAT_POST_SKIP.match(rest)
             if pm:
                 end += pm.end()
@@ -605,13 +626,19 @@ def find_seat_mentions(text: str, masked: list[tuple[int, int]]) -> list[SeatMen
 
 # ============================================================================ clauses
 _CONN = re.compile(
-    r"\s*,?\s*\b(?P<c>and then|and only then|and only after that|and after that|and afterwards|and finally|and next|"
+    r"\s*,?\s*\b(?P<c>(?:and |but )?(?:only )?(?:once|when|as soon as|after|now that) (?:it|that|this|they) "
+    r"(?:is|are|has been|have been|'s|lies|sits|stands) (?:there|in|in place|done|placed|seated|down|flat|finished|set|"
+    r"in position)(?![a-z ]*\b(?:hole|pocket|tray)\b[^,;]*,)"
+    r"|(?:and )?with (?:that|this|it) (?:in place|done|there|finished|seated|set)|(?:and )?that done|"
+    r"and then|and only then|and only after that|and after that|and afterwards|and finally|and next|"
     r"after that|after this|after it is (?:in|done|placed|there|seated)|after doing (?:that|so|this)|only after that|"
     r"only then|afterwards|then|finally|next(?! to)|followed by|later|before you|before|after you have|after you've|"
     r"after you|after having|but only after|only after|but after|after|once you have|once you've|once that is done|once|"
     r"as soon as|when you have|"
     r"starting with|beginning with|"
     r"and also|and|but|as well as|plus)\b\s*,?\s*")
+_THEN_RE = re.compile(r"(?:and |but )?(?:only )?(?:once|when|as soon as|after|now that) (?:it|that|this|they) "
+                      r"|(?:and )?with (?:that|this|it) |(?:and )?that done")
 _THEN = {"and then", "and only then", "and only after that", "and after that", "and afterwards", "and finally",
          "and next", "after that", "after this", "only after that", "only then", "afterwards", "then", "finally",
          "next", "followed by", "later", "once that is done"}
@@ -645,10 +672,17 @@ def split_clauses(norm: str) -> list[Clause]:
                       r"as soon as|when you have|when)\b\s*", sent)
         parts: list[tuple[str, str]] = []
         sm_ = re.match(r"^(?:start(?:ing)?|begin(?:ning)?) (?:with|from) ", sent)
+        wm_ = re.match(r"^with (?=(?:the|a|an) [^,]*\b(?:lying|sitting|standing|placed|laid|set|seated|resting|in|over|on)\b"
+                       r"[^,]*\b(?:hole|pocket|tray|bolt)\b[^,]*,)", sent)
         if hm and "," in sent:
             head_conn = "after" if not hm.group(1).startswith("before") else "before"
             head, rest = sent[hm.end():].split(",", 1)
             parts.append((head_conn + "-head", head.strip()))
+            sent = rest.strip()
+        elif wm_:
+            # "with the washer lying flat over the largest hole, run the bolt through it": that state comes first
+            head, rest = sent[wm_.end():].split(",", 1)
+            parts.append(("after-head", head.strip()))
             sent = rest.strip()
         elif sm_ and re.search(r",| and ", sent[sm_.end():]):
             # "begin with the washer and lay it ...", "starting with the bigger bolt, put each bolt ..."
@@ -688,7 +722,7 @@ def split_clauses(norm: str) -> list[Clause]:
                 pass
             elif c in ("starting with", "beginning with"):
                 c = "start"
-            elif c in _THEN:
+            elif c in _THEN or _THEN_RE.match(c):
                 c = "then"
             elif c in _AFTER:
                 c = "after"
@@ -864,7 +898,7 @@ def analyse_clause(cl: Clause) -> Frame:
     kind = fr.moved.kind if fr.moved else ""
     others = [m for m in live if m is not fr.moved]
     if kind == "washer" or (fr.moved_is_pronoun):
-        bolts = [m for m in others if m.kind == "bolt"]
+        bolts = [m for m in others if m.kind == "bolt" or (m.kind is None and m.state == "standing")]
         if bolts:
             fr.on = bolts[0]
         elif re.search(r"\b(?:its|the) shank\b|\bthe standing\b|\bthe head of\b", residual):
@@ -881,6 +915,14 @@ def analyse_clause(cl: Clause) -> Frame:
     fr.stand = bool(_STAND_RE.search(pose_text))
     if fr.moved and fr.moved.state == "standing" and not fr.moved.state_rel:
         fr.stand = True
+    # "leave the small one", "leave the other bolt be": no seat, no base, no pose -> a part to keep out
+    if (fr.verb == "leave" and fr.moved is not None and not (fr.seat or fr.on or fr.seat_pronoun or fr.on_pronoun)
+            and not fr.stand and not re.search(r"\b(?:in|into|over|on|onto|inside|flat|there)\b",
+                                                residual[fr.moved.end:])):
+        fr.moved.negated = True
+        fr.negated.append(fr.moved)
+        fr.moved = None
+        fr.stand = False
     # 6. ellipsis
     fr.same_as_prev = bool(re.search(r"\b(?:do the same|same (?:way|thing)|likewise|similarly|repeat)\b", residual))
     fr.elliptical = not fr.verb or fr.same_as_prev
@@ -1144,10 +1186,11 @@ class SceneView:
             self.xy = [(float(p.pos[0]), float(p.pos[1])) for p in scene.parts]
             self.state = [getattr(p, "start", "") or "" for p in scene.parts]
             self.in_seat = [getattr(p, "in_seat", "") or "" for p in scene.parts]
+            self.conf = [float(getattr(p, "conf", 1.0)) for p in scene.parts]
             fx, fy = float(scene.fixture_xy[0]), float(scene.fixture_xy[1])
             self.fixture = (fx, fy, float(scene.fixture_yaw))
         else:
-            self.parts, self.xy, self.state, self.in_seat = [], [], [], []
+            self.parts, self.xy, self.state, self.in_seat, self.conf = [], [], [], [], []
             self.fixture = (FIXTURE_NOMINAL[0], FIXTURE_NOMINAL[1], math.radians(FIXTURE_NOMINAL[2]))
 
     def seat_world(self, sid: str) -> tuple[float, float]:
@@ -1301,6 +1344,12 @@ class Grounder:
         free = [c for c in cands if c not in taken]
         if free:
             cands = free
+        if self.has_scene and len(cands) > 1:
+            # a doubtful detection (perception conf < 0.5) is not a rival in a comparison when enough sure ones remain
+            sure = [c for c in cands if self.v.conf[c] >= 0.5]
+            need = 3 if any(x.size == "middle" for x in ent.mentions) else 2
+            if len(sure) >= need or (len(sure) == 1 and not any(x.size or x.pos for x in ent.mentions)):
+                cands = sure
         size = next((x.size for x in ent.mentions if x.size), "")
         by_len = any(x.by_length for x in ent.mentions)
         pos = next((x.pos for x in ent.mentions if x.pos), ())
@@ -1324,8 +1373,10 @@ class Grounder:
                 cands = ranked
             else:
                 allk = [c for c in self.pool(kind)]
-                if len([c for c in cands]) < 2 and len(allk) < 2:
-                    pass
+                if len(allk) < 2 and size in ("small", "large", "rank1", "rank2"):
+                    # "the smaller bolt" names a rival: with one bolt seen, the other may be the one missed
+                    conf = min(conf, 0.6)
+                    why.append(f"'{m.text}': only one {kind or 'part'} seen")
                 if size == "middle" and len(cands) < 3:
                     conf = min(conf, 0.6)
                     why.append(f"'{m.text}': middle of {len(cands)}")
@@ -1378,10 +1429,19 @@ class Grounder:
                 else:
                     conf = min(conf, 0.4 if self.has_scene else 0.3)
                     why.append(f"'{m.text}': {len(cands)} candidates")
+        if self.has_scene and len(cands) > 1 and not (size or pos):
+            # equally good candidates: a confident detection before a doubtful one
+            top = cands[0]
+            sure = [x for x in cands if self.v.conf[x] >= 0.5]
+            if self.v.conf[top] < 0.5 and sure:
+                cands = sure + [x for x in cands if x not in sure]
         c = cands[0]
         if c in taken:
             conf = min(conf, 0.4)
             why.append(f"'{m.text}' resolved to a part already used")
+        if self.has_scene and self.v.conf[c] < 0.7:
+            conf = min(conf, max(0.3, self.v.conf[c]))
+            why.append(f"'{m.text}': perception is unsure of {self.pid(c)} ({self.v.conf[c]:.2f})")
         ent.part = self.pid(c)
         ent.instance = c if self.has_scene else -1
         ent.conf = conf
@@ -1617,8 +1677,11 @@ def parse(instruction: str, scene: SceneEstimate | None = None, fixture_seats: d
                             notes.append(f"{owner} has a {SEATS[sid]['kind']}, the text says {sp.kind}")
                             conf = min(conf, 0.5)
                         if not sid:
+                            # no seat of its own (perceived size wrong?): the nearest-sized seat of that kind
+                            rows = POCKETS if sp.kind == "pocket" else HOLES
+                            sid = min(rows, key=lambda r: abs(int(r.split("_m")[1]) - PARTS[owner]["m"]))
                             conf = min(conf, 0.3)
-                            notes.append(f"{owner} has no own {sp.kind}")
+                            notes.append(f"{owner} has no own {sp.kind}; nearest is {sid}")
                     if sp.generic and sid and not sp.canonical:
                         conf = min(conf, 0.9)
                 if not sid and k == "washer" and sp.kind == "hole":
