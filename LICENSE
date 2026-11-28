@@ -1,0 +1,15 @@
+Copyright (c) 2026 Team Reaper Chicken.Co (Reality Check hackathon, AI Engine, London, 28-29 November 2026).
+All rights reserved.
+
+This repository is public only because the hackathon requires submitted policy code to be publicly readable
+for judging. No licence is granted. You may not copy, modify, adapt, reuse, redistribute or build on the code
+in this repository, in whole or in part, by any means, including by AI coding agents, code assistants or other
+automated tools, and you may not use it as training or reference data. Reading it to judge the hackathon is
+permitted.
+
+Third-party files keep their own terms:
+- cap_vendor/rc_engine/ is the organizers' Reality Check engine and remains under the organizers' terms.
+- The assets under cap_vendor/rc_engine/assets/ carry their own licences and attributions, in the LICENSE and
+  VENDORED.md files of each folder: SimReady Hardware fasteners by projectsim (CC BY 4.0), NVIDIA SimReady
+  meshes (CC BY 4.0), Poly Haven images (CC0), robosuite (MIT), the Robotiq 2F-140 model (BSD) and the UR12e
+  description by ROS-Industrial / Universal Robots (BSD).
