@@ -898,6 +898,7 @@ class SceneView:
         else:
             self.parts, self.xy, self.state, self.in_seat, self.conf = ([], [], [], [], [])
             self.fixture = (FIXTURE_NOMINAL[0], FIXTURE_NOMINAL[1], math.radians(FIXTURE_NOMINAL[2]))
+        self.moved = None
 
     def seat_world(self, sid: str) -> tuple[float, float]:
         x, y, yaw = self.fixture
@@ -977,8 +978,24 @@ class Grounder:
 
     def pid(self, c) -> str:
         return self.v.parts[c] if self.has_scene else c
+    MOVED_MIN = 0.5
+    MOVED_STATIC = 0.15
+    MOVED_GAP = 0.2
 
-    def resolve(self, ent: Entity, taken: set, hint: list[str]) -> None:
+    def _mv(self, c) -> float | None:
+        mv = self.v.moved
+        if mv is None or not self.has_scene or (not 0 <= c < len(mv)) or (mv[c] is None) or math.isnan(mv[c]):
+            return None
+        return float(mv[c])
+
+    def _moved_first(self, cands: list) -> list:
+        known = sorted(((self._mv(c), c) for c in cands if self._mv(c) is not None), key=lambda t: -t[0])
+        if len(known) >= 2 and known[0][0] >= self.MOVED_MIN and (known[0][0] - known[1][0] >= self.MOVED_GAP):
+            top = known[0][1]
+            return [top] + [c for c in cands if c != top]
+        return cands
+
+    def resolve(self, ent: Entity, taken: set, hint: list[str], goal: bool=False) -> None:
         m = ent.head
         kind = ent.kind
         cands = self.pool(kind)
@@ -1002,6 +1019,14 @@ class Grounder:
             else:
                 ent.part = next((p for p in PARTS if kind is None or kind_of(p) == kind))
             return
+        moved_on = goal and self.has_scene and (self.v.moved is not None)
+        if moved_on and len(cands) > 1:
+            mvs = [self._mv(c) for c in cands]
+            if any((v is not None and v >= self.MOVED_MIN and (c not in taken) for c, v in zip(cands, mvs))):
+                keep = [c for c, v in zip(cands, mvs) if v is None or v > self.MOVED_STATIC]
+                if keep and len(keep) < len(cands):
+                    why.append(f"'{m.text}': goal views: {len(cands) - len(keep)} {kind or 'part'}(s) stay put")
+                    cands = keep
         if m.msize or m.mm or m.mlen:
             dm = [c for c in cands if _desig_match(m, self.pid(c))]
             if not dm and m.mm:
@@ -1103,6 +1128,8 @@ class Grounder:
                 hits = [c for c in cands if self.pid(c) in hint]
                 if hits:
                     hits.sort(key=lambda c: hint.index(self.pid(c)))
+                    if moved_on:
+                        hits = self._moved_first(hits)
                     if len(hits) > 1 and self.has_scene:
                         conf = min(conf, 0.6)
                     else:
@@ -1115,6 +1142,8 @@ class Grounder:
             else:
                 conf = min(conf, 0.4 if self.has_scene else 0.3)
                 why.append(f"'{m.text}': {len(cands)} candidates")
+                if moved_on:
+                    cands = self._moved_first(cands)
         if self.has_scene and len(cands) > 1 and (not pos):
             top = cands[0]
             pool = [x for x in cands if self.pid(x) == self.pid(top)] if size else cands
@@ -1177,7 +1206,7 @@ def _seat_from_note(note: str, kind: str, view: SceneView) -> tuple[str, float, 
         return ('', 0.5, f'no {kind} for M{v}')
     return ('', 1.0, '')
 
-def parse(instruction: str, scene: SceneEstimate | None=None, fixture_seats: dict | None=None) -> TaskSpec:
+def parse(instruction: str, scene: SceneEstimate | None=None, fixture_seats: dict | None=None, moved: list | None=None) -> TaskSpec:
     notes: list[str] = []
     norm = normalise(instruction)
     if _LAST_TYPOS:
@@ -1186,6 +1215,8 @@ def parse(instruction: str, scene: SceneEstimate | None=None, fixture_seats: dic
     frames = [analyse_clause(c) for c in clauses]
     sym, negated, mentions = build_goals(frames, notes)
     view = SceneView(scene)
+    if moved is not None and scene is not None and (len(moved) == len(view.parts)):
+        view.moved = list(moved)
     g = Grounder(view, notes)
     conf = 0.9 if _LAST_TYPOS else 1.0
     if not sym:
@@ -1213,6 +1244,12 @@ def parse(instruction: str, scene: SceneEstimate | None=None, fixture_seats: dic
     for sg in sym:
         if sg.part.plural and sg.part.kind and g.has_scene:
             insts = [i for i, p in enumerate(view.parts) if kind_of(p) == sg.part.kind]
+            if view.moved is not None and len(insts) > 1:
+                mvs = [g._mv(i) for i in insts]
+                if any((v is not None and v >= g.MOVED_MIN for v in mvs)):
+                    keep = [i for i, v in zip(insts, mvs) if v is None or v > g.MOVED_STATIC]
+                    if len(keep) >= 2:
+                        insts = keep
             for k, inst in enumerate(insts):
                 mm = Mention(sg.part.kind, sg.part.start, sg.part.end, sg.part.text + f'#{k}')
                 e = Entity([mm], sg.part.kind, view.parts[inst], inst, 1.0, '')
@@ -1261,7 +1298,7 @@ def parse(instruction: str, scene: SceneEstimate | None=None, fixture_seats: dic
             if g.has_scene:
                 st = [view.parts[i] for i in g.pool('bolt') if view.state[i] == 'standing']
                 hint = st or hint
-        g.resolve(e, taken, hint)
+        g.resolve(e, taken, hint, goal=sg is not None)
         taken.add(e.instance if g.has_scene else e.part)
     for pm, gl in groups:
         firsts = [e.instance for e in ents if e.part and e.instance >= 0 and any(((m.start < pm.start or m.priority) and (not m.plural) for m in e.mentions))]

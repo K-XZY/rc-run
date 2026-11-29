@@ -181,6 +181,7 @@ class ClassicalPolicy:
         self.unwinds = 0
         self.real = False
         self.maybe_real = False
+        self._moved0 = None
         self._deferred = None
         self._dwell_on = None
         self.dwell_unlike = None
@@ -210,6 +211,8 @@ class ClassicalPolicy:
             return refine(images, proprio, prior, None)
         from classical.perception import estimate_scene
         new = estimate_scene(images, None, proprio, None)
+        if self.REFINE_TABLE_BOUNDS and (not self.maybe_real):
+            new.parts = [p for p in new.parts if self.TABLE_X[0] <= float(p.pos[0]) <= self.TABLE_X[1] and self.TABLE_Y[0] <= float(p.pos[1]) <= self.TABLE_Y[1]]
         self._raw_new = new
         out = _match_scene(prior, new)
         out.fixture_xy, out.fixture_yaw = (np.asarray(prior.fixture_xy, float), float(prior.fixture_yaw))
@@ -249,6 +252,7 @@ class ClassicalPolicy:
             rec['rematch'] = rematch
         self.resyncs.append(rec)
     PARK_REMATCH = True
+    REFINE_TABLE_BOUNDS = True
     REMATCH_STEAL_MOVE = 0.03
     REMATCH_FIXTURE_CLEAR = 0.03
 
@@ -346,13 +350,40 @@ class ClassicalPolicy:
         if drop:
             self.diag.append({'dedupe': [(parts[k].part, [round(float(v), 4) for v in parts[k].pos[:2]], round(float(getattr(parts[k], 'conf', 1.0)), 2)) for k in sorted(drop)]})
             sc.parts = [p for k, p in enumerate(parts) if k not in drop]
+    GROUND_MOVED = True
+    GROUND_MOVED_D = 0.03
+
+    def _goal_moved(self, scene, images, goal):
+        if not self.GROUND_MOVED or self.maybe_real or self.real or (not self.crosscheck) or (scene is None):
+            return None
+        try:
+            if images and goal:
+                from classical import goalcheck
+                mv = [float(v) for v in goalcheck.observe(scene, images, goal).moved]
+                self._moved0 = [(p.part.split('_')[0], np.asarray(p.pos[:2], float), v) for p, v in zip(scene.parts, mv)]
+                self.diag.append({'moved0': [(p.part, None if math.isnan(v) else round(v, 2)) for p, v in zip(scene.parts, mv)]})
+                return mv
+            ref = getattr(self, '_moved0', None)
+            if not ref:
+                return None
+            out = []
+            for p in scene.parts:
+                kind, xy = (p.part.split('_')[0], np.asarray(p.pos[:2], float))
+                near = [(float(np.linalg.norm(xy - q)), v) for k, q, v in ref if k == kind]
+                d, v = min(near, key=lambda t: t[0]) if near else (1.0, float('nan'))
+                out.append(v if d <= self.GROUND_MOVED_D else float('nan'))
+            return out
+        except Exception as exc:
+            self.diag.append({'moved_error': f'{type(exc).__name__}: {exc}'[:160]})
+            return None
 
     def parse(self, instruction, scene, images=None, goal=None):
         if getattr(self, '_parse_hook', None) is not None:
             return self._parse_hook(instruction, scene)
         from classical.taskspec import parse
         try:
-            spec = parse(instruction, scene)
+            moved = self._goal_moved(scene, images, goal)
+            spec = parse(instruction, scene) if moved is None else parse(instruction, scene, moved=moved)
         except Exception as exc:
             spec = None
             self.diag.append({'parse_error': f'{type(exc).__name__}: {exc}'[:160]})
@@ -404,6 +435,11 @@ class ClassicalPolicy:
             self._sim_fast_turn(self.maybe_real)
             self._sim_grip(self.maybe_real)
             self._sim_sort(self.maybe_real)
+            self._sim_washer(self.maybe_real)
+            self._real_edge(self.maybe_real)
+            import scripted.skills_fixture as _sf
+            _sf.SIDE_INSERT_SIM = not self.maybe_real
+            self._sim_washer_soft(self.maybe_real)
             if self.real:
                 self.crosscheck = False
                 self.diag.append({'real': True})
@@ -421,6 +457,9 @@ class ClassicalPolicy:
             self._sim_fast_turn(False)
             self._sim_grip(False)
             self._sim_sort(False)
+            self._sim_washer(False)
+            self._real_edge(False)
+            self._sim_washer_soft(False)
         from scripted import make_expert
         from governor import Governor
         self.expert = make_expert(self.twin.sim)
@@ -542,6 +581,7 @@ class ClassicalPolicy:
             last = dq
             acts.append({'type': 'joint_delta', 'values': [float(v) for v in dq], 'gripper': 1.0})
         return acts
+    LOOK_CROSSCHECK = True
     FIXTURE_MEAN = True
     FIXTURE_MEAN_MAX = 0.006
 
@@ -557,6 +597,42 @@ class ClassicalPolicy:
         scene.fixture_xy = 0.5 * (f0 + f1)
         scene.fixture_yaw = float(s0.fixture_yaw) + 0.5 * dyaw
         self.diag.append({'fixture_mean': [round(float(v), 4) for v in scene.fixture_xy]})
+    LOOK_KEEP_XCHECK = True
+    LOOK_KEEP_MAX_D = 0.05
+
+    def _look_keep_xcheck(self, spec, scene):
+        import copy
+        from classical import goalcheck
+        s0, sc0 = (self.spec, self.scene)
+        ref0 = {r.id: r for r in s0.parts}
+        out, kept = (copy.deepcopy(spec), [])
+        for k, g0 in enumerate(s0.goals):
+            g1 = out.goals[k]
+            kit1 = {r.id: r.part for r in out.parts}
+            r0 = ref0.get(g0.part)
+            pid0 = r0.part if r0 is not None else g0.part
+            if pid0 == kit1.get(g1.part, g1.part) or g0.on or g1.on:
+                continue
+            i0 = r0.instance if r0 is not None else -1
+            if not 0 <= i0 < len(sc0.parts):
+                continue
+            xy0 = np.asarray(sc0.parts[i0].pos[:2], float)
+            hits = [(float(np.linalg.norm(np.asarray(p.pos[:2], float) - xy0)), i) for i, p in enumerate(scene.parts) if p.part == pid0]
+            if not hits or min(hits)[0] > self.LOOK_KEEP_MAX_D:
+                continue
+            i = min(hits)[1]
+            old = kit1.get(g1.part, g1.part)
+            out = goalcheck._with_goal(out, k, scene, part_inst=i)
+            for r in out.parts:
+                if r.id == pid0:
+                    r.instance = i
+            out.goals[k].seat, out.goals[k].pose = (g0.seat, g0.pose)
+            kept.append([k, old, pid0, g0.seat])
+        if not kept or len({g.part for g in out.goals}) != len(out.goals):
+            return spec
+        out.notes = '; '.join((x for x in (out.notes, f'look: step-0 goal-view goals kept {kept}') if x))
+        self.diag.append({'look_keep': kept})
+        return out
 
     def _look_perceive(self, env: dict):
         from twin import Twin
@@ -590,9 +666,14 @@ class ClassicalPolicy:
             if len(scene.parts) < len(self.scene.parts) - 1 and self.scene.parts:
                 raise RuntimeError(f'look sees {len(scene.parts)} parts, home saw {len(self.scene.parts)}')
             self._fixture_mean(scene)
-            spec = self.parse(env.get('instruction', ''), scene)
+            if self.LOOK_CROSSCHECK and (not self.maybe_real):
+                spec = self.parse(env.get('instruction', ''), scene, getattr(self, 'home_images', None), getattr(self, 'goal_images', None))
+            else:
+                spec = self.parse(env.get('instruction', ''), scene)
             if len(spec.goals) != len(self.spec.goals):
                 raise RuntimeError('look parse differs in goal count')
+            if self.LOOK_KEEP_XCHECK and (not self.maybe_real) and any((d.get('changed') for d in self.diag if 'crosscheck' in d)):
+                spec = self._look_keep_xcheck(spec, scene)
             tw, spec, scene = self._twin_with_fallbacks(spec, scene, getattr(self, 'home_images', None), getattr(self, 'goal_images', None))
         except Exception as exc:
             self.diag.append({'look_error': f'{type(exc).__name__}: {exc}'[:200]})
@@ -881,11 +962,29 @@ class ClassicalPolicy:
     SIM_GRIP = False
     SIM_FAST_FLAGS = ('SIM_GRIP_SETTLED', 'SIM_GRIP_CLEAR', 'SIM_GRIP_PRECLOSE')
     SIM_SORT = True
+    REAL_EDGE = True
+
+    def _real_edge(self, real: bool) -> None:
+        import scripted.skills_fixture as _sf
+        if hasattr(_sf, 'REAL_EDGE_CLEAR'):
+            _sf.REAL_EDGE_CLEAR = bool(self.REAL_EDGE) and bool(real)
 
     def _sim_sort(self, real: bool) -> None:
         import scripted.skills_tray as _st
         if hasattr(_st, 'SORT_FAST'):
             _st.SORT_FAST = bool(self.SIM_SORT) and (not real)
+    SIM_WASHER_DEEP = False
+
+    def _sim_washer(self, real: bool) -> None:
+        import scripted.skills_stack as _ss
+        if hasattr(_ss, 'SIM_DEEP_ENGAGE'):
+            _ss.SIM_DEEP_ENGAGE = bool(self.SIM_WASHER_DEEP) and (not real)
+    SIM_WASHER_SOFT = True
+
+    def _sim_washer_soft(self, real: bool) -> None:
+        import scripted.skills_fixture as _sf
+        if hasattr(_sf, 'SIM_WASHER_SOFT'):
+            _sf.SIM_WASHER_SOFT = bool(self.SIM_WASHER_SOFT) and (not real)
     TCP_SOFT = 0.4
     TCP_HARD = 0.48
     TCP_CMD_CAP = 0.36

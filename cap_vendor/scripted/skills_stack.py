@@ -13,6 +13,9 @@ LEVEL_ENGAGE = 0.012
 LEVEL_CAP = math.radians(12.0)
 LEVEL_CAP_SHORT = math.radians(20.0)
 LEVEL_CARRY_Z = 0.28
+SIM_DEEP_ENGAGE = False
+DEEP_ENGAGE = 0.045
+DEEP_TIP_CLEAR = 0.02
 
 def _rmin(a, b) -> np.ndarray:
     a = a / np.linalg.norm(a)
@@ -258,7 +261,19 @@ def washer_on_bolt_phases(ex, sim, goal, prefix: str='g0:'):
                 sr = StageRegrasp(ex, sim, goal, reo, lp, stage=not near)
                 out = (out if not near else []) + sr.phases()
         return (no_pause(out + lp.phases()), reo)
-    place = StraightPlace(ex, sim, goal.part, reo, axis, HOVER_ABOVE_TIP + ENGAGE, prefix, retreat=0.1)
+    washer = part_of(sim, goal.part)
+
+    def depth(s):
+        if not SIM_DEEP_ENGAGE:
+            return HOVER_ABOVE_TIP + ENGAGE
+        from .core import finger_depths
+        from .reorient import _tcp_meas, ref_point
+        p, R = _tcp_meas(ex, s)
+        d_ref = float((R.T @ (ref_point(s, goal.part) - p))[2])
+        pad, tip = finger_depths(washer.outer_diameter)
+        room = d_ref - (2.0 * pad - tip) - DEEP_TIP_CLEAR
+        return HOVER_ABOVE_TIP + max(ENGAGE, min(DEEP_ENGAGE, room))
+    place = StraightPlace(ex, sim, goal.part, reo, axis, depth, prefix, retreat=0.1)
     return (no_pause(reo.phases() + place.phases()), reo)
 
 def washer_on_bolt_canonical(sim, goal) -> dict:
