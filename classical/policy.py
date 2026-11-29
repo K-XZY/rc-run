@@ -106,6 +106,7 @@ class ClassicalPolicy:
     REFINE_EACH_DESCENT = True
     REFINE_EACH_DESCENT_KINDS = ('bolt',)
     DESCENT_REFINE2 = 10
+    REFINE2_MAX_JUMP = 0.01
     REFINE_MAX_JUMP = 0.03
     REFINE_MAX_JUMP_CONF = 0.08
     REFINE_MIN_CONF = 0.5
@@ -123,6 +124,8 @@ class ClassicalPolicy:
     FORCE_GOV_SIM = False
     FORCE_CAP = 100.0
     FORCE_HOLD = 4
+    SIM_FORCE_GUARD = True
+    SIM_FORCE_GUARD_CAP = 120.0
     START_SYNC_ERR = 0.005
     REAL_TRAY_BLOCK_CLEAR = 0.02
     REAL_TRAY_BLOCK_CLEAR_FLAT = 0.035
@@ -190,6 +193,7 @@ class ClassicalPolicy:
         self._twin_f = 0.0
         self._fgov_left = 0
         self.force_holds = 0
+        self.force_guards = 0
         self._grip_seen = False
         self._dwell_prev = None
         self._dwell_steps = 0
@@ -254,7 +258,7 @@ class ClassicalPolicy:
     PARK_REMATCH = True
     REFINE_TABLE_BOUNDS = True
     REMATCH_STEAL_MOVE = 0.03
-    REMATCH_FIXTURE_CLEAR = 0.03
+    REMATCH_FIXTURE_CLEAR = 0.06
 
     def _rematch_goals(self, scene, prior, new) -> list:
         import copy
@@ -582,6 +586,7 @@ class ClassicalPolicy:
             acts.append({'type': 'joint_delta', 'values': [float(v) for v in dq], 'gripper': 1.0})
         return acts
     LOOK_CROSSCHECK = True
+    LOOK_GHOST_MERGE = True
     FIXTURE_MEAN = True
     FIXTURE_MEAN_MAX = 0.006
 
@@ -633,6 +638,35 @@ class ClassicalPolicy:
         out.notes = '; '.join((x for x in (out.notes, f'look: step-0 goal-view goals kept {kept}') if x))
         self.diag.append({'look_keep': kept})
         return out
+    LOOK_KEEP_GOAL_PARTS = True
+    LOOK_RESTORE_D = 0.03
+    LOOK_RESTORE_MOVED = 0.5
+
+    def _look_restore_goal_parts(self, scene):
+        import copy
+        s0, sc0, mv0 = (self.spec, self.scene, getattr(self, '_moved0', None))
+        if s0 is None or sc0 is None or (not mv0) or (len(mv0) != len(sc0.parts)):
+            return
+        ref = {r.id: r for r in s0.parts}
+        back = []
+        for g in s0.goals:
+            r = ref.get(g.part)
+            i0 = r.instance if r is not None else -1
+            if not 0 <= i0 < len(sc0.parts) or not mv0[i0][2] >= self.LOOK_RESTORE_MOVED:
+                continue
+            h = sc0.parts[i0]
+            views = list(getattr(h, 'views', None) or [])
+            if len(views) < 2 and 'wrist' not in views:
+                continue
+            xy0 = np.asarray(h.pos[:2], float)
+            kind = h.part.split('_')[0]
+            near = [(float(np.linalg.norm(np.asarray(p.pos[:2], float) - xy0)), p.part.split('_')[0]) for p in scene.parts]
+            if any((d <= self.LOOK_RESTORE_D and k == kind for d, k in near)) or any((d <= 0.02 for d, _ in near)):
+                continue
+            scene.parts.append(copy.deepcopy(h))
+            back.append((h.part, [round(float(v), 4) for v in xy0], round(float(getattr(h, 'conf', 1.0)), 2)))
+        if back:
+            self.diag.append({'look_restore': back})
 
     def _look_perceive(self, env: dict):
         from twin import Twin
@@ -663,8 +697,18 @@ class ClassicalPolicy:
             if new_only:
                 self.diag.append({'look_dropped': [(p.part, round(float(p.conf), 2)) for p in new_only]})
                 scene.parts = [p for p in scene.parts if all((p is not q for q in new_only))]
+            if self.LOOK_KEEP_GOAL_PARTS and (not self.maybe_real):
+                self._look_restore_goal_parts(scene)
             if len(scene.parts) < len(self.scene.parts) - 1 and self.scene.parts:
-                raise RuntimeError(f'look sees {len(scene.parts)} parts, home saw {len(self.scene.parts)}')
+                if not (self.LOOK_GHOST_MERGE and (not self.maybe_real)):
+                    raise RuntimeError(f'look sees {len(scene.parts)} parts, home saw {len(self.scene.parts)}')
+                lost = [h for h in self.scene.parts if not any((q.part.split('_')[0] == h.part.split('_')[0] and float(np.linalg.norm(np.asarray(q.pos[:2]) - np.asarray(h.pos[:2]))) < 0.05 for q in scene.parts))]
+                ghost = [h for h in lost if len(getattr(h, 'views', None) or []) == 1 and 'wrist' not in (getattr(h, 'views', None) or [])]
+                if not ghost:
+                    raise RuntimeError(f'look sees {len(scene.parts)} parts, home saw {len(self.scene.parts)}')
+                keep = [h for h in lost if all((h is not g for g in ghost))]
+                scene.parts = list(scene.parts) + keep
+                self.diag.append({'look_ghosts': [(h.part, [round(float(v), 3) for v in h.pos[:2]]) for h in ghost], 'look_kept': [h.part for h in keep]})
             self._fixture_mean(scene)
             if self.LOOK_CROSSCHECK and (not self.maybe_real):
                 spec = self.parse(env.get('instruction', ''), scene, getattr(self, 'home_images', None), getattr(self, 'goal_images', None))
@@ -719,6 +763,10 @@ class ClassicalPolicy:
         jump = float(np.linalg.norm(np.asarray(pe.pos[:2]) - np.asarray(pp.pos[:2])))
         rec = {'step': step, 'part': name, 'conf': round(float(getattr(pe, 'conf', 1.0)), 2), 'jump_mm': round(jump * 1000, 1), 's': round(time.time() - t0, 3)}
         conf = float(getattr(pe, 'conf', 1.0))
+        if self.REFINE2_MAX_JUMP and (not self.maybe_real) and (self.refined.get(name, 0) >= 2) and (jump > self.REFINE2_MAX_JUMP):
+            rec['rejected'] = 'second_jump'
+            self.refines.append(rec)
+            return
         if conf >= self.REFINE_MIN_CONF and (jump <= self.REFINE_MAX_JUMP or (jump <= self.REFINE_MAX_JUMP_CONF and conf >= 0.6)):
             if jump < self.REFINE_XY_ONLY:
                 import copy as _copy
@@ -912,7 +960,10 @@ class ClassicalPolicy:
                     dq = self._tcp_cap(dq)
                     dq = np.clip(dq, -MAX_DQ, MAX_DQ)
                     g = float(np.clip(g, 0.0, 1.0))
-                    self.twin.step(dq, g)
+                    if self._fguard():
+                        dq, g, _f = self._guarded_step(dq, g)
+                    else:
+                        self.twin.step(dq, g)
                     self.last_g = g
                     actions.append({'type': 'joint_delta', 'values': [float(v) for v in dq], 'gripper': g})
                     break
@@ -929,7 +980,12 @@ class ClassicalPolicy:
                     self._fgov_left -= 1
                     lead = np.asarray(self.twin.env.target, float)[:6] - np.asarray(self.twin.env.data.qpos[:6], float)
                     dq = np.clip(-0.5 * lead, -0.04, 0.04)
-                self._twin_f = self._twin_step_force(dq, g)
+                if self._fguard():
+                    dq, g, self._twin_f = self._guarded_step(dq, g)
+                else:
+                    self._twin_f = self._twin_step_force(dq, g)
+            elif self._fguard():
+                dq, g, _f = self._guarded_step(dq, g)
             else:
                 self.twin.step(dq, g)
             self.last_g = g
@@ -1050,6 +1106,34 @@ class ClassicalPolicy:
             f = float(env.safety_peaks.get('tcp_force_n', 0.0))
             env.safety_peaks = {k: max(saved[k], env.safety_peaks.get(k, 0.0)) for k in saved}
         return f
+
+    def _fguard(self) -> bool:
+        return bool(self.SIM_FORCE_GUARD and (not self.real) and (not self.maybe_real))
+
+    def _guarded_step(self, dq, g):
+        from scripted.skills_fixture import _sim_restore, _sim_snapshot
+        sim = self.twin.sim
+        snap = _sim_snapshot(sim)
+        lead = np.asarray(self.twin.env.target, float)[:6] - np.asarray(self.twin.env.data.qpos[:6], float)
+        f = self._twin_step_force(dq, g)
+        cap = float(self.SIM_FORCE_GUARD_CAP)
+        if f <= cap:
+            return (dq, g, f)
+        self.force_guards += 1
+        g_hold = float(np.clip(self.last_g, 0.0, 1.0))
+        best = None
+        for back in (0.5, 1.0):
+            cand = np.clip(-back * lead, -0.04, 0.04)
+            _sim_restore(sim, snap)
+            fc = self._twin_step_force(cand, g_hold)
+            if fc <= cap:
+                return (cand, g_hold, fc)
+            if best is None or fc < best[2]:
+                best = (cand, g_hold, fc)
+        if best[0] is not cand:
+            _sim_restore(sim, snap)
+            self._twin_step_force(best[0], best[1])
+        return best
 
     def _dwell_hold(self, g_meas: float, step: int):
         g_twin = float(self.twin.sim.obs.gripper)

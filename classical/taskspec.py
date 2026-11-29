@@ -988,6 +988,10 @@ class Grounder:
             return None
         return float(mv[c])
 
+    def _moving(self, c, on: bool) -> bool:
+        v = self._mv(c) if on else None
+        return v is not None and v >= self.MOVED_MIN
+
     def _moved_first(self, cands: list) -> list:
         known = sorted(((self._mv(c), c) for c in cands if self._mv(c) is not None), key=lambda t: -t[0])
         if len(known) >= 2 and known[0][0] >= self.MOVED_MIN and (known[0][0] - known[1][0] >= self.MOVED_GAP):
@@ -1063,7 +1067,7 @@ class Grounder:
         if free:
             cands = free
         if self.has_scene and len(cands) > 1:
-            sure = [c for c in cands if self.v.conf[c] >= 0.5]
+            sure = [c for c in cands if self.v.conf[c] >= 0.5 or self._moving(c, moved_on)]
             need = 3 if any((x.size == 'middle' for x in ent.mentions)) else 2
             if len(sure) >= need or (len(sure) == 1 and (not any((x.size or x.pos for x in ent.mentions)))):
                 cands = sure
@@ -1147,8 +1151,8 @@ class Grounder:
         if self.has_scene and len(cands) > 1 and (not pos):
             top = cands[0]
             pool = [x for x in cands if self.pid(x) == self.pid(top)] if size else cands
-            sure = [x for x in pool if self.v.conf[x] >= 0.5]
-            if self.v.conf[top] < 0.5 and sure:
+            sure = [x for x in pool if self.v.conf[x] >= 0.5 or self._moving(x, moved_on)]
+            if self.v.conf[top] < 0.5 and (not self._moving(top, moved_on)) and sure:
                 cands = sure + [x for x in cands if x not in sure]
         c = cands[0]
         if c in taken:
