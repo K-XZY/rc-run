@@ -443,7 +443,11 @@ class ClassicalPolicy:
             self._real_edge(self.maybe_real)
             import scripted.skills_fixture as _sf
             _sf.SIDE_INSERT_SIM = not self.maybe_real
+            import scripted.bt as _bt
+            if hasattr(_bt, 'LEAN_LAST_SIM'):
+                _bt.LEAN_LAST_SIM = not self.maybe_real
             self._sim_washer_soft(self.maybe_real)
+            _sf.M24SEAT_SIM = not self.maybe_real
             if self.real:
                 self.crosscheck = False
                 self.diag.append({'real': True})

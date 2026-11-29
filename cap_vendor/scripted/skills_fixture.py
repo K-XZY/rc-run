@@ -119,6 +119,8 @@ UNWIND_STEP = 0.045
 STALL_TICKS = 3
 
 def _stall_exit(ph, ex, dq):
+    if getattr(ph, 'no_stall', False):
+        return (dq, ph.grip, False)
     if float(np.max(np.abs(dq))) < 0.002:
         ph._still = getattr(ph, '_still', 0) + 1
         if ph._still >= STALL_TICKS:
@@ -794,6 +796,8 @@ GRASP_TOL_POS = 0.001
 GRASP_TOL_ROT = 0.015
 SI_SIDEINSERT = os.environ.get('RC_SI_SIDEINSERT', '1') == '1'
 SIDE_INSERT_SIM = True
+SI_M24SEAT = os.environ.get('RC_SI_M24SEAT', '1') == '1'
+M24SEAT_SIM = True
 SIDE_MAX_DIAMETER = 0.0165
 SIDE_FORCE_MAX = 90.0
 SIDE_Q_MIN = 0.8
@@ -870,7 +874,13 @@ class InsertBolt(_Skill):
             sf = SIM_FAST_TURN
             push = [Move(R + 'push_turn', self._push_turn_spot, CLOSED, vmax=SIM_PUSH_TURN_V if sf else 0.1, tol_pos=0.02, tol_rot=0.12, max_steps=120), Move(R + 'push_above', self._push_above, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.05, max_steps=200), Move(R + 'push_down', self._push_down, CLOSED, vmax=SIM_PUSH_DOWN_V if sf else slow, tol_pos=0.004, tol_rot=0.05, max_steps=100), Move(R + 'push', self._push, CLOSED, vmax=0.08, tol_pos=0.004, tol_rot=0.05, max_steps=100), Move(R + 'push_up', self._push_up, CLOSED, vmax=SIM_PUSH_UP_V if sf else 0.15, tol_pos=0.01, tol_rot=0.1, max_steps=80), Wait(R + 'push_settle', steps=2, grip=CLOSED), Check(R + 'pushed_over', self._pushed, on_fail=R + 'push_turn', grip=CLOSED)]
         sq = [] if regrasp else self._square(sim, self._push_above if push else self._hover, CLOSED if push else self.g_pre)
-        return sq + regrasp + push + [Move(R + 'hover', self._hover, self.g_pre, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200), Move(R + 'descend', self._grasp, self.g_pre, vmax=slow, tol_pos=GRASP_TOL_POS, tol_rot=GRASP_TOL_ROT, max_steps=120), GripRamp(R + 'close', CLOSED, steps=8), Move(R + 'lift', self._lift, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.08, max_steps=120), Check(R + 'lifted', self._lifted, on_fail=R + 'hover', grip=CLOSED), *self._turn_phases(fast), Check(R + 'held_turn', self._held, on_fail=R + 'hover', grip=CLOSED), Move(R + 'carry', self._carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250), Move(R + 'preplace', self._preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=100), Check(R + 'held_preplace', self._held, on_fail=R + 'hover', grip=CLOSED)] + self._place_phases()
+        return sq + regrasp + push + [Move(R + 'hover', self._hover, self.g_pre, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200), Move(R + 'descend', self._grasp, self.g_pre, vmax=slow, tol_pos=GRASP_TOL_POS, tol_rot=GRASP_TOL_ROT, max_steps=120), GripRamp(R + 'close', CLOSED, steps=8), Move(R + 'lift', self._lift, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.08, max_steps=120), Check(R + 'lifted', self._lifted, on_fail=R + 'hover', grip=CLOSED), *self._turn_phases(fast), Check(R + 'held_turn', self._held, on_fail=R + 'hover', grip=CLOSED), Move(R + 'carry', self._carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250), self._preplace_move(), Check(R + 'held_preplace', self._held, on_fail=R + 'hover', grip=CLOSED)] + self._place_phases()
+
+    def _preplace_move(self):
+        m = Move(R + 'preplace', self._preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=100)
+        if SI_M24SEAT and M24SEAT_SIM:
+            m.no_stall = True
+        return m
 
     def _place_phases(self):
         slide = [GripRamp(P + 'release_slide', SIDE_SLIDE_G, steps=SIDE_SLIDE_STEPS)] if self._mem.get('side_plan') else []
@@ -882,7 +892,7 @@ class InsertBolt(_Skill):
         if held and self._in_entry(sim):
             return self._place_phases()
         side = [] if held else [Move(R + 'side_back', lambda s: self._side_pose(s, 0.08), self.g_pre, vmax=self.rt(0.3, 'transit'), tol_pos=0.005, tol_rot=0.04, max_steps=250), Move(R + 'side_in', lambda s: self._side_pose(s, 0.0), self.g_pre, vmax=0.05, tol_pos=0.002, tol_rot=0.03, max_steps=120), GripRamp(R + 'side_close', CLOSED, steps=8), Recover(R + 'side_held', ok_fn=self._held, grip=CLOSED)]
-        return side + [Move(R + 'lift_out', self._lift_out, CLOSED, vmax=0.04, tol_pos=0.004, tol_rot=0.05, max_steps=150), Move(R + 'carry', self._carry, CLOSED, vmax=0.3, tol_pos=0.006, tol_rot=0.03, max_steps=250), Move(R + 'preplace', self._preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=100), Check(R + 'held_preplace', self._held, on_fail=R + 'side_back' if not held else R + 'preplace', grip=CLOSED)] + self._place_phases()
+        return side + [Move(R + 'lift_out', self._lift_out, CLOSED, vmax=0.04, tol_pos=0.004, tol_rot=0.05, max_steps=150), Move(R + 'carry', self._carry, CLOSED, vmax=0.3, tol_pos=0.006, tol_rot=0.03, max_steps=250), self._preplace_move(), Check(R + 'held_preplace', self._held, on_fail=R + 'side_back' if not held else R + 'preplace', grip=CLOSED)] + self._place_phases()
 
     def _lean_side_frame(self, sim):
         pts = sim.env.bolt_points(self.name)
@@ -917,7 +927,7 @@ class InsertBolt(_Skill):
         from .reorient import Canon, Reorient
         rg = Reorient(self, sim, self.name, Canon('bolt_head_down'), lambda _s: (np.zeros(3), 0.0), prefix='lean:')
         hover = rg.pick.phases()[0]
-        return self._square(sim, hover.target_fn, g_open) + [hover, Wait(R + 'lean_side:pick:descend', 2, g_open), Move(R + 'lean_side_back', lambda s: self._lean_side_pose(s, 0.08), g_open, vmax=0.3, tol_pos=0.005, tol_rot=0.04, max_steps=250), Move(R + 'lean_side_in', lambda s: self._lean_side_pose(s, 0.0), g_open, vmax=0.05, tol_pos=0.002, tol_rot=0.03, max_steps=120), GripRamp(R + 'lean_side_close', CLOSED, steps=8), Recover(R + 'lean_side_held', ok_fn=self._held, grip=CLOSED), Move(R + 'lean_side_out', self._lean_side_out, CLOSED, vmax=0.08, tol_pos=0.005, tol_rot=0.05, max_steps=100), *self._turn_phases(fast), Check(R + 'held_turn', self._held, on_fail=R + 'lean_side_back', grip=CLOSED), Move(R + 'carry', self._carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250), Move(R + 'preplace', self._preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=100), Check(R + 'held_preplace', self._held, on_fail=R + 'lean_side_back', grip=CLOSED)] + self._place_phases()
+        return self._square(sim, hover.target_fn, g_open) + [hover, Wait(R + 'lean_side:pick:descend', 2, g_open), Move(R + 'lean_side_back', lambda s: self._lean_side_pose(s, 0.08), g_open, vmax=0.3, tol_pos=0.005, tol_rot=0.04, max_steps=250), Move(R + 'lean_side_in', lambda s: self._lean_side_pose(s, 0.0), g_open, vmax=0.05, tol_pos=0.002, tol_rot=0.03, max_steps=120), GripRamp(R + 'lean_side_close', CLOSED, steps=8), Recover(R + 'lean_side_held', ok_fn=self._held, grip=CLOSED), Move(R + 'lean_side_out', self._lean_side_out, CLOSED, vmax=0.08, tol_pos=0.005, tol_rot=0.05, max_steps=100), *self._turn_phases(fast), Check(R + 'held_turn', self._held, on_fail=R + 'lean_side_back', grip=CLOSED), Move(R + 'carry', self._carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250), self._preplace_move(), Check(R + 'held_preplace', self._held, on_fail=R + 'lean_side_back', grip=CLOSED)] + self._place_phases()
 
     def _side_plan_ok(self, sim) -> bool:
         env = sim.env

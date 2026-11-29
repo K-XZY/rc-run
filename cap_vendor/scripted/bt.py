@@ -1,6 +1,17 @@
 from __future__ import annotations
+import os
 import numpy as np
 from .core import OPEN, VERSION, Kin
+SI_LEANLAST = os.environ.get('RC_SI_LEANLAST', '1') == '1'
+LEAN_LAST_SIM = True
+
+def _bolt_upended(sim, part: str) -> bool:
+    try:
+        _p, R = sim.part_pose(part)
+    except Exception:
+        return False
+    z = float(R[2, 0])
+    return abs(z) >= 0.3 and z <= 0.94
 MAX_RETRIES = 3
 REPICK_CAP = 3
 LOST_TICKS = 3
@@ -47,6 +58,7 @@ class BTExpert:
         self.recover = None
         self.park = None
         self.starts = [0] * len(self.goals)
+        self._order: list[int] | None = None
         self._lost_ticks = 0
         self._phase = 'start'
         self.home = _Home(sim) if self._odd_arm(sim) else None
@@ -93,8 +105,21 @@ class BTExpert:
             return ph.endswith((':carry', ':hover')) or ':stage:carry' in ph or ':stage:lower' in ph
         return ph.startswith('place:') and ph.endswith((':drop', ':steady'))
 
+    def _work_order(self, sim) -> list[int]:
+        if self._order is None:
+            n = len(self.goals)
+            order = list(range(n))
+            if SI_LEANLAST and LEAN_LAST_SIM and (not self.ordered) and (n > 1):
+                late = {k for k in range(n) if self.forms[k] in ('hole_vertical', 'bolt_through_washer') and str(self.goals[k].part).startswith('bolt') and _bolt_upended(sim, self.goals[k].part)}
+                late_parts = {self.goals[k].part for k in late}
+                late |= {k for k in range(n) if getattr(self.goals[k], 'on', None) in late_parts}
+                if late and len(late) < n:
+                    order = [k for k in order if k not in late] + [k for k in order if k in late]
+            self._order = order
+        return self._order
+
     def _goal_to_work(self, sim, ev) -> int | None:
-        for k in range(len(self.goals)):
+        for k in self._work_order(sim):
             if k in self.abandoned:
                 if self.ordered:
                     return None
