@@ -38,6 +38,24 @@ def _fk_model():
     return model, mujoco.MjData(model), model.camera("wrist").id
 
 
+def palm_pose(q) -> tuple[np.ndarray, np.ndarray]:
+    """World pose (pos, 3x3 rot) of the engine's gripperframe site (z = approach, y = finger-open axis) for joint
+    angles q: FK on the engine's robot model (needs rc_engine)."""
+    fk = _fk_model()
+    if fk is None:
+        raise RuntimeError("palm FK needs rc_engine (robot_spec) importable")
+    import mujoco
+    model, data, _cam = fk
+    data.qpos[:] = 0.0
+    data.qpos[:6] = np.asarray(q, float)
+    mujoco.mj_kinematics(model, data)
+    sid = model.site("gripperframe").id
+    base_z = 0.187 - float(data.xpos[model.body("base_link").id][2])
+    pos = data.site_xpos[sid].copy()
+    pos[2] += base_z
+    return pos, data.site_xmat[sid].reshape(3, 3).copy()
+
+
 def wrist_camera(q=None) -> Camera:
     """The wrist camera's world pose for joint angles `q` (default HOME)."""
     if q is None or np.allclose(np.asarray(q, float), HOME_Q, atol=2e-3):

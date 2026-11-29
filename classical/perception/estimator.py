@@ -247,8 +247,12 @@ DROP_LEFT_ONLY = False  # dropped real parts (found 1109 -> 1074); the phantoms 
 WASHER_CIRCLE_FIT = False  # oracle-seg test: circle fit 0.62 mm median vs 0.13 for the 3-D silhouette fit
 SMALL_BLOB_PX = 0  # both-kind fits for small rings: identity 449 -> 428 of 461 on the stress sets, off
 SPLIT_RESIDUAL = True
+HAND_OPEN_MIN = 0.95        # below this gripper reading at step 0 the HOME finger mask is widened by the net's hand
 REAL_DETECT = True          # sim-vs-real detector at step 0 (real.detect_real)
 REAL_FIXTURE_NOMINAL = False  # real cell: force the fixture to cell.json nominal instead of measuring it
+REAL_KEEP_UNSEEN = False      # real: keep tripod blobs where the wrist sees nothing: off, 5 -> 28 false parts on 75 real episodes, +0 found
+REAL_LEFT_ONLY_OK = False     # real: keep left-tripod-only parts: off, 5 -> 39 false parts on 75 real episodes, +0 found
+REAL_CLIPPED_WRIST_RULE = True  # real: a frame-cut wrist blob neither decides the size nor duplicates a tripod part
 REIDENTIFY_MARGIN = 0.05
 REFINE_SPLIT_ROUND = True
 REFINE_SOFT = True  # soft-probability polish: washers 0.20 -> 0.16 mm, nut p95 1.06 -> 0.84, bolt p95 1.05 -> 0.98; ~0.1 s
@@ -360,6 +364,21 @@ class SceneEstimator:
             cyan = {c: fill_holes((cyan_mask(images[c]) | (labels[c] == 1)).astype(np.uint8)) for c in CAMS}
         valid_w = (~cv2.dilate(self.robot_wrist.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
                    ).astype(np.uint8)
+        grip = None if proprio is None else proprio.get("gripper")
+        # the HOME finger mask is for a fully open hand (sim reads ~1.0); the real hand reads ~0.80 open, its
+        # fingers stand further in: then the net's robot pixels count as the hand too, and wrist part pixels on
+        # or next to the hand do not count
+        # real mode only: in sim the hand opens to ~1.0, and a sim resync's re-estimate (prior None, the hand
+        # possibly closed) must stay exactly as it was
+        partly_closed = bool(real) and grip is not None and float(grip) < HAND_OPEN_MIN
+        if partly_closed and prior is None:
+            hand = cv2.dilate(((labels["wrist"] == 2) | self.robot_wrist).astype(np.uint8),
+                              np.ones((9, 9), np.uint8)).astype(bool)
+            valid_w = (valid_w.astype(bool) & ~hand).astype(np.uint8)
+            lab = labels["wrist"].copy()
+            lab[hand & (lab >= 3)] = 0
+            labels["wrist"] = lab
+            self.notes.append(f"hand reads {float(grip):.2f}: hand pixels from the net excluded")
         if real:
             valid_w = (valid_w.astype(bool) & ~cv2.dilate(((labels["wrist"] == 2) | (labels["wrist"] >= 3)).astype(
                 np.uint8), np.ones((7, 7), np.uint8)).astype(bool)).astype(np.uint8)
@@ -508,19 +527,30 @@ class SceneEstimator:
                 clusters.append([d])
             else:
                 best.append(d)
+        if getattr(self, "real", False) and REAL_CLIPPED_WRIST_RULE:
+            keep = []
+            for cl in clusters:
+                if len(cl) == 1 and cl[0].cam == "wrist" and cl[0].clipped and any(
+                        all(o.cam != "wrist" for o in other) and other[0].kind == cl[0].kind
+                        and np.linalg.norm(other[0].world[:2] - cl[0].world[:2]) < 0.08 for other in clusters if other is not cl):
+                    self.notes.append(f"real: dropped a frame-cut wrist blob beside a tripod-seen part at {np.round(cl[0].world, 3)}")
+                    continue
+                keep.append(cl)
+            clusters = keep
         out, fits = [], []
         for cl in clusters:
             # a detection seen in one side view only, small, is likely noise
             if len(cl) == 1 and cl[0].cam != "wrist" and cl[0].area < 25:
                 continue
-            if not any(d.cam == "wrist" for d in cl) and self._wrist_would_see(cams["wrist"], cl, labels):
+            if not (REAL_KEEP_UNSEEN and getattr(self, "real", False)) and not any(d.cam == "wrist" for d in cl) \
+                    and self._wrist_would_see(cams["wrist"], cl, labels):
                 self.notes.append(f"dropped a side-only blob the wrist view should see at {np.round(cl[0].world, 3)}")
                 continue
             weak_real = False
             if getattr(self, "real", False) and not any(d.cam == "wrist" for d in cl) and len({d.cam for d in cl}) < 2:
                 # real: a part should be seen by the wrist or by both tripods; the high right tripod alone is kept
                 # (weak, conf halved: the look pose re-measures it), the grazing left tripod alone is not
-                if cl[0].cam != "right" or cl[0].area < 60:
+                if (cl[0].cam != "right" and not REAL_LEFT_ONLY_OK) or cl[0].area < 60:
                     self.notes.append(f"real: dropped a single-tripod blob at {np.round(cl[0].world, 3)}")
                     continue
                 weak_real = True
@@ -778,6 +808,9 @@ class SceneEstimator:
         # views used for position: the exact wrist view when it sees the part whole; otherwise calibrated sides
         pos_views = ([d for d in cl if ok_w(d)] or [d for d in cl if d.cam != "wrist"] or list(cl))
         shape_views = [d for d in cl if all(d is not p for p in pos_views)]
+        if getattr(self, "real", False) and REAL_CLIPPED_WRIST_RULE:
+            # real: a blob cut by the frame edge looks like a shorter part; it must not pick the size
+            shape_views = [d for d in shape_views if not (d.cam == "wrist" and d.clipped)]
         if any(d.cam == "wrist" for d in pos_views):
             # the exact wrist view sees it whole: a small or clipped side blob must not decide identity or size
             shape_views = [d for d in shape_views if d.area >= 150 and not d.clipped]

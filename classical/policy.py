@@ -137,6 +137,9 @@ class ClassicalPolicy:
     LOOK_SETTLE = 4      # held steps at the look pose before its images are used
     # grasp descents: the pick skill's, and the reorient skill's (standing bolts, nuts, washers are picked there)
     REFINE_PHASES = (":pick:descend", "reorient:descend", ":repick:descend")
+    REFINE_EACH_DESCENT = True   # the two hover refines restart at every new descent onto the part...
+    REFINE_EACH_DESCENT_KINDS = ("bolt",)   # ...for bolts (a bolt pushed over or staged lies elsewhere than the twin's;
+    # a thin washer's re-grasp refine lost tg024 s13 while the bolt's won tg030 s10)
     DESCENT_REFINE2 = 10      # descent steps before the second refine (refine_twice)
     REFINE_MAX_JUMP = 0.03   # m: a refine moving a part farther than this needs conf >= 0.6 ...
     REFINE_MAX_JUMP_CONF = 0.08   # ... and never farther than this
@@ -222,6 +225,7 @@ class ClassicalPolicy:
         self.look_steps = 0
         self.refined: dict[str, int] = {}
         self.descend_steps: dict[str, int] = {}
+        self._prev_phase = ""       # the expert phase of the step before (a descent starts when it changes)
         self.pending_refine: str | None = None
         self.refines: list[dict] = []
         self.unwinds = 0
@@ -251,6 +255,11 @@ class ClassicalPolicy:
         if getattr(self, "_refine_hook", None) is not None:   # offline evaluation hook (eval_hooks.py)
             return self._refine_hook(images, proprio, prior)
         if not full:
+            from classical.perception import refine
+            return refine(images, proprio, prior, None)
+        if getattr(self, "real", False):
+            # real arm: a full estimate away from HOME runs the sim path (the real detector needs HOME) and, with a
+            # prior, skips the fixture-phantom filters; refine around the prior instead (no new parts)
             from classical.perception import refine
             return refine(images, proprio, prior, None)
         from classical.perception import estimate_scene
@@ -391,7 +400,10 @@ class ClassicalPolicy:
             t3 = time.time()
             self.twin, self.spec, self.scene = self._twin_with_fallbacks(self.spec, self.scene, images, goal)
             self.t_parts = {"perceive": round(t2 - t1, 3), "parse": round(t3 - t2, 3), "twin": round(time.time() - t3, 3)}
-            if self.use_look:
+            # real arm: no look re-estimate. On 58 real recordings a re-estimate near the look pose added ~1.7 false
+            # parts per episode and lost or misplaced the target in 7 (the step-0 fixture-phantom filters need the HOME
+            # view); the hover refines set each grasp from the step-0 estimate instead
+            if self.use_look and not self.real:
                 self.look_state = "go"
         from scripted import make_expert
         from governor import Governor
@@ -838,9 +850,15 @@ class ClassicalPolicy:
                         self._deferred = (dq, g, self.expert)
                         return self._reply(key, d, hold, "dwell")
             ph = str(getattr(self.expert, "phase", ""))
+            prev_ph, self._prev_phase = self._prev_phase, ph
             if (self.use_hover_refine and any(t in ph for t in self.REFINE_PHASES) and actions
                     and self._goal_part_of_phase(ph) not in self.twin.held_parts()):
                 part = self._goal_part_of_phase(ph)
+                # a new descent onto this part (another grasp after a push, a stage or a resync) refines again: the
+                # count was per episode, so every later grasp went in blind (tg007 s10: the bolt pushed over lay
+                # elsewhere than the twin's, and each grasp took its shank and lost it)
+                if self.REFINE_EACH_DESCENT and prev_ph != ph and part.startswith(self.REFINE_EACH_DESCENT_KINDS):
+                    self.refined[part], self.descend_steps[part] = 0, 0
                 self.descend_steps[part] = self.descend_steps.get(part, 0) + 1
                 # refine 1: at the start of the descent (12-30 cm over the part); refine 2 (flag): DESCENT_REFINE2
                 # steps later, closer, while the part is still clear of the fingers
