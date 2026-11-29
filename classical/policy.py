@@ -13,6 +13,7 @@ import base64
 import io
 import os
 import sys
+import math
 import time
 from pathlib import Path
 
@@ -132,8 +133,8 @@ class ClassicalPolicy:
     # Look pose (perception worker): palm 0.56 m over (0.70, -0.20) world, pointing down; the wrist camera sees
     # the whole spawn area there, unlike at HOME where the open gripper hides the lower 40% of its view.
     LOOK_Q = np.array([-3.1783, -1.6369, -1.8017, -1.2738, 1.5708, 0.3560])
-    LOOK_VMAX = 0.05     # rad per step toward the look pose (the per-step clamp)
-    LOOK_SETTLE = 1      # held steps at the look pose (its images are posed by FK on the measured joints)
+    LOOK_VMAX = 0.04     # rad per step toward the look pose
+    LOOK_SETTLE = 4      # held steps at the look pose before its images are used
     # grasp descents: the pick skill's, and the reorient skill's (standing bolts, nuts, washers are picked there)
     REFINE_PHASES = (":pick:descend", "reorient:descend", ":repick:descend")
     DESCENT_REFINE2 = 10      # descent steps before the second refine (refine_twice)
@@ -294,7 +295,30 @@ class ClassicalPolicy:
             self.diag.append({"off_table": [(p.part, [round(float(v), 3) for v in p.pos[:2]])
                                             for p in sc.parts if all(p is not k for k in keep)]})
             sc.parts = keep
+        self._dedupe(sc)
         return sc
+
+    DEDUPE_MAX = 0.015   # m; also at most 0.75 x the part's nominal size (M number), so touching neighbours stay apart
+
+    def _dedupe(self, sc) -> None:
+        """Two detections of one kit id closer than a part can be to another of its kind are one part: keep the more
+        confident (tg034 s10: the look saw the standing M30 twice, 3 mm apart, from the wrist and the right camera;
+        the twin got two interpenetrating bolts and its goal bolt was pushed off)."""
+        import re
+        parts, drop = list(sc.parts), set()
+        for i in range(len(parts)):
+            for j in range(i + 1, len(parts)):
+                a, b = parts[i], parts[j]
+                if i in drop or j in drop or a.part != b.part:
+                    continue
+                m = re.search(r"_m(\d+)", a.part)
+                lim = min(self.DEDUPE_MAX, 0.00075 * float(m.group(1))) if m else self.DEDUPE_MAX
+                if float(np.linalg.norm(np.asarray(a.pos[:2], float) - np.asarray(b.pos[:2], float))) < lim:
+                    drop.add(j if float(getattr(a, "conf", 1.0)) >= float(getattr(b, "conf", 1.0)) else i)
+        if drop:
+            self.diag.append({"dedupe": [(parts[k].part, [round(float(v), 4) for v in parts[k].pos[:2]],
+                                          round(float(getattr(parts[k], "conf", 1.0)), 2)) for k in sorted(drop)]})
+            sc.parts = [p for k, p in enumerate(parts) if k not in drop]
 
     def parse(self, instruction, scene, images=None, goal=None):
         """TaskSpec from the instruction. Only when the parser fails or finds no goal, the goal views (the finished
@@ -505,6 +529,24 @@ class ClassicalPolicy:
             acts.append({"type": "joint_delta", "values": [float(v) for v in dq], "gripper": 1.0})
         return acts
 
+    FIXTURE_MEAN = True        # the look's fixture estimate averaged with step 0's (sim; see _fixture_mean)
+    FIXTURE_MEAN_MAX = 0.006   # m: estimates further apart than this are not averaged (the look's is kept)
+
+    def _fixture_mean(self, scene) -> None:
+        """The fixture as the mean of the step-0 (HOME) and the look estimates: their errors are nearly independent
+        (sim, 40 episodes: HOME 1.01 mm, look 0.83 mm, mean 0.53 mm). Not on the real arm, where real.py measures it."""
+        s0 = getattr(self, "scene0", None)
+        if not self.FIXTURE_MEAN or self.real or s0 is None or s0.fixture_xy is None or scene.fixture_xy is None:
+            return
+        f0, f1 = np.asarray(s0.fixture_xy, float), np.asarray(scene.fixture_xy, float)
+        if float(np.linalg.norm(f0 - f1)) > self.FIXTURE_MEAN_MAX:
+            self.diag.append({"fixture_mean": "skipped", "d_mm": round(float(np.linalg.norm(f0 - f1)) * 1000, 2)})
+            return
+        dyaw = (float(scene.fixture_yaw) - float(s0.fixture_yaw) + math.pi) % (2 * math.pi) - math.pi
+        scene.fixture_xy = 0.5 * (f0 + f1)
+        scene.fixture_yaw = float(s0.fixture_yaw) + 0.5 * dyaw
+        self.diag.append({"fixture_mean": [round(float(v), 4) for v in scene.fixture_xy]})
+
     def _look_perceive(self, env: dict):
         """At the look pose: a new estimate from the look views; rebuild the twin from it, arm where it is."""
         from twin import Twin
@@ -545,6 +587,7 @@ class ClassicalPolicy:
                 scene.parts = [p for p in scene.parts if all(p is not q for q in new_only)]
             if len(scene.parts) < len(self.scene.parts) - 1 and self.scene.parts:
                 raise RuntimeError(f"look sees {len(scene.parts)} parts, home saw {len(self.scene.parts)}")
+            self._fixture_mean(scene)
             spec = self.parse(env.get("instruction", ""), scene)
             if len(spec.goals) != len(self.spec.goals):
                 raise RuntimeError("look parse differs in goal count")

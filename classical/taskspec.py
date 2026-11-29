@@ -1429,10 +1429,13 @@ class Grounder:
                 else:
                     conf = min(conf, 0.4 if self.has_scene else 0.3)
                     why.append(f"'{m.text}': {len(cands)} candidates")
-        if self.has_scene and len(cands) > 1 and not (size or pos):
-            # equally good candidates: a confident detection before a doubtful one
+        if self.has_scene and len(cands) > 1 and not pos:
+            # equally good candidates: a confident detection before a doubtful one. A size word cannot tell two
+            # detections of the same kit id apart, so with one the swap stays among those (tg007 s10: a leaning
+            # M24 read as a lying M30 at conf 0.38 was taken for "the M30" over the real one at 0.95)
             top = cands[0]
-            sure = [x for x in cands if self.v.conf[x] >= 0.5]
+            pool = [x for x in cands if self.pid(x) == self.pid(top)] if size else cands
+            sure = [x for x in pool if self.v.conf[x] >= 0.5]
             if self.v.conf[top] < 0.5 and sure:
                 cands = sure + [x for x in cands if x not in sure]
         c = cands[0]

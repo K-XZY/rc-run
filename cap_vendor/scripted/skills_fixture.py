@@ -940,6 +940,12 @@ class SeatNut(_Skill):
 BOLT_RELEASE_ABOVE = 0.001
 
 
+# The grasp descent's tolerance. A head gripped off the pads' centre is pushed by the first pad to touch it, and the
+# bolt turns about its shank's contact with the table (2-4 deg on an M16, which tilts it as much in the bore).
+GRASP_TOL_POS = 0.001
+GRASP_TOL_ROT = 0.015
+
+
 class InsertBolt(_Skill):
     """A lying bolt, gripped top-down across its head (the pads' edge at the bearing face, so the shank
     can go all the way into the bore), turned head-up with a horizontal approach, lowered into its bore
@@ -983,7 +989,8 @@ class InsertBolt(_Skill):
                                              CLOSED if push else self.g_pre)
         return sq + regrasp + push + [
             Move(R + "hover", self._hover, self.g_pre, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200),
-            Move(R + "descend", self._grasp, self.g_pre, vmax=slow, tol_pos=0.003, tol_rot=0.03, max_steps=120),
+            Move(R + "descend", self._grasp, self.g_pre, vmax=slow, tol_pos=GRASP_TOL_POS, tol_rot=GRASP_TOL_ROT,
+                 max_steps=120),
             GripRamp(R + "close", CLOSED, steps=8),
             Move(R + "lift", self._lift, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.08, max_steps=120),
             Check(R + "lifted", self._lifted, on_fail=R + "hover", grip=CLOSED),
