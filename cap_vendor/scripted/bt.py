@@ -147,6 +147,27 @@ class BTExpert:
         return None
 
     def _build_leaf(self, sim, k: int):
+        """The leaf for goal k. With the S3 levers on (core.SIM_RETIME / SIM_FUSE), a fragile goal (core.s3_fragile)
+        and every goal built while another fragile goal is still unplaced keep base timings (core.S3_OFF): the
+        fragile placement then starts from the arm state and scene it has without the levers."""
+        from . import core
+        if not (core.SIM_RETIME or core.SIM_FUSE):
+            return self._build_leaf_plain(sim, k)
+        from .pick import part_of
+        ev = sim.evaluate()
+        off = core.s3_fragile(part_of(sim, self.goals[k].part)) or any(
+            j != k and core.s3_fragile(part_of(sim, g.part)) and not self.placed(sim, j, ev)
+            for j, g in enumerate(self.goals))
+        prev, core.S3_OFF = core.S3_OFF, off
+        try:
+            leaf = self._build_leaf_plain(sim, k)
+        finally:
+            core.S3_OFF = prev
+        if off:
+            leaf.s3_off = True
+        return leaf
+
+    def _build_leaf_plain(self, sim, k: int):
         from . import ComposedExpert
         goal, form = self.goals[k], self.forms[k]
         if form in ("sort", "stand", "washer_on_bolt"):
@@ -170,6 +191,11 @@ class BTExpert:
         self._lost_ticks = 0
         self._reason = reason
         self.leaf = self._build_leaf(sim, k)
+        from . import core
+        if core.SIM_GRIP_CLEAR:  # for the simulation-only release timing (core.release_early): goals still to come
+            ev = sim.evaluate()
+            self.leaf.sim_more_goals = any(j != k and j not in self.abandoned and not self.placed(sim, j, ev)
+                                           for j in range(len(self.goals)))
         return True
 
     def _fold_leaf(self):

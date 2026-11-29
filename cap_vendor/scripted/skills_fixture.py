@@ -30,7 +30,8 @@ import math
 
 import numpy as np
 
-from .core import (CLOSED, OPEN, Check, Grip, MoveTo, Park, Phase, PhaseExpert, Wait, down_R, q_ref,
+from . import core as _core
+from .core import (CLOSED, OPEN, Check, Grip, MoveTo, Park, Phase, PhaseExpert, Wait, down_R, q_ref, retime,
                    rot_err, wrap)
 
 VERSION = "skills_fixture-0.3"
@@ -40,6 +41,22 @@ OPEN_MAX = 0.8  # the real gripper is never commanded wider than 0.8 open
 # topple approach right after the first goal). Hand 0.30 m/s and wrist 1.0 rad/s keep it under 0.45.
 FAST = 0.30
 WMAX = 1.0
+# Simulation-only timing of InsertBolt's free moves around the head-up turn (off by default: datagen and the real
+# arm keep the timings below; classical/policy.py turns it on when the arm is not real). When on:
+#   lift       rises only SIM_LIFT_RISE (the `lifted` check still sees the bolt off the table), and the turn takes
+#              the rest of the rise to its spot over the pick (the turn is wrist-bound for 40-80 ticks; the rise
+#              under it is free);
+#   turn       hand SIM_TURN_V, wrist SIM_TURN_W (the commanded flange speed stays capped at 0.40 m/s by the core);
+#   push-over  the push heading is taken while travelling (at 30 cm at least) to above the push start, so the
+#              push_above move is only the short descent; push_down and push_up at SIM_PUSH_DOWN_V / SIM_PUSH_UP_V;
+#   square     the turn back to top-down after a horizontal approach (the next skill's first move after a bolt
+#              insertion) at SIM_SQUARE_W instead of WMAX (it is wrist-bound at 1.0 rad/s for ~30 ticks).
+SIM_FAST_TURN = False
+SIM_LIFT_RISE = 0.08
+SIM_TURN_V, SIM_TURN_W = 0.20, 1.7
+SIM_SQUARE_W = 1.5
+SIM_PUSH_TURN_V = 0.25
+SIM_PUSH_DOWN_V, SIM_PUSH_UP_V = 0.12, 0.25
 HOVER = 0.02  # pre-place clearance over the seat (the part's lowest point over the seat's top face)
 R, P = "reorient:", "place:"
 
@@ -216,12 +233,17 @@ class GripRamp(Phase):
         self._g0 = None
 
     def step(self, ex, sim):
+        from . import core
         from .core import gripper_meas, hold_dq
+        gm = float(gripper_meas(sim))
         if self._g0 is None:
-            self._g0 = float(gripper_meas(sim))
+            self._g0 = gm
         f = min(1.0, (self.t + 1) / self.steps)
         g = self._g0 + f * (self.value - self._g0)
-        return hold_dq(self, ex, sim), g, self.t >= self.steps
+        done = self.t >= self.steps
+        if core.release_early(self, ex, sim) and core.pads_clear(self, gm) and not done:
+            done = True  # (b) the pads are off the part: the next phase starts (it commands the full opening)
+        return hold_dq(self, ex, sim), g, done
 
 
 class Move(MoveTo):
@@ -253,6 +275,8 @@ class Move(MoveTo):
             self.grip = float(self.grip_fn(sim))
         p, Rq = ex.kin.fk(q)
         c = p.copy() if getattr(self, "_carrot", None) is None else self._carrot
+        if self.t == 0 and _core.SIM_FUSE and (h := _core.fuse_take(sim, self, pos)) is not None:
+            c = h  # fused start: the carrot sets off from where the last free move handed over
         d = np.asarray(pos, float) - c
         n, run = float(np.linalg.norm(d)), self.vmax * CONTROL_DT
         arrived = n <= run
@@ -266,6 +290,8 @@ class Move(MoveTo):
             self._near = self._near + 1 if (dp < 3 * self.tol_pos and dr < 3 * self.tol_rot) else 0
             # the noisy finish only for moves whose tolerance allows it (not the sub-mm thin-washer descent)
             noisy_ok = self.tol_pos >= 0.0015 and self._near >= self.NEAR_STEPS
+            if _core.SIM_FUSE and _core.fuse_out(self, ex, sim, pos, dp, dr < self.tol_rot):
+                return np.zeros(6), self.grip, True
             # No waiting on the measured arm (rule 14, no pauses): the next phase starts from the target.
             if (dp < self.tol_pos and dr < self.tol_rot) or noisy_ok:
                 return np.zeros(6), self.grip, True
@@ -290,6 +316,8 @@ class Move(MoveTo):
 
 
 class Recover(Phase):
+    fuse_skip = True  # (core.SIM_FUSE: a no-op unless the goal failed, so a move before it may hand over past it)
+
     """After a drop: if the goal's pose test fails, plan the skill again from the live state (a bolt stuck
     tilted in its hole is gripped from the side and lifted out to the pre-place pose; a nut on the pocket
     rim or an off-centre washer is picked again), at most `MAX_RECOVER` times. Otherwise a no-op.
@@ -312,7 +340,7 @@ class Recover(Phase):
         ex._mem.clear()
         ex._mem.update(keep)
         ex._mem.pop("rise", None)
-        new = ex.phases_for(sim)
+        new = ex.phases_s3(sim)
         if ex.park:
             new += [Move(P + "rise", ex._rise_before_park, OPEN_MAX, vmax=0.15, tol_pos=0.01, tol_rot=0.2,
                          max_steps=80), Park("park")]
@@ -324,6 +352,8 @@ class Recover(Phase):
 class MoveDirect(Move):
     """The core MoveTo stepping (no carrot), ending cleanly on its last step: the washer skill's moves,
     whose sub-mm pinch height the carrot's lag made unreliable."""
+
+    FUSE = False  # (core.SIM_FUSE: never fused)
 
     def step(self, ex, sim):
         """The MoveTo step as gated at 309bcac: gain 0.5, strict tolerances (no loosening, no deadband)."""
@@ -372,6 +402,7 @@ class _Skill(PhaseExpert):
         self.p = _part(sim, self.name)
         self._mem: dict = {}
         self.recoveries = 0
+        self.s3_off = bool(_core.S3_OFF)  # (core.S3_OFF at construction: this goal keeps base timings)
         super().__init__(sim)
 
     def request_jump(self, label: str) -> None:
@@ -421,7 +452,7 @@ class _Skill(PhaseExpert):
                 keep = {k: self._mem[k] for k in ("tilt", "tilt_margin", "topple_try") if k in self._mem}
                 self._mem.clear()
                 self._mem.update(keep)
-                new = self.phases_for(sim)
+                new = self.phases_s3(sim)
                 if self.park:
                     new += [Move(P + "rise", self._rise_before_park, OPEN_MAX, vmax=0.15, tol_pos=0.01,
                                  tol_rot=0.2, max_steps=80), Park("park")]
@@ -429,6 +460,22 @@ class _Skill(PhaseExpert):
                 self.phase = new[0].name
                 new[0].reset()
         return super().act(sim)
+
+    def phases_s3(self, sim):
+        """phases_for for a re-plan, with core.S3_OFF as it was when this goal's leaf was built."""
+        prev, _core.S3_OFF = _core.S3_OFF, self.s3_off
+        try:
+            return self.phases_for(sim)
+        finally:
+            _core.S3_OFF = prev
+
+    def rt(self, v: float, kind: str) -> float:
+        """core.retime for this goal's free moves, except where a washer is placed, a bolt goes through one, or a
+        small nut (M16 and under) is seated: those goals keep every timing (in the A/B each lost episodes)."""
+        if self.s3_off or self.p.shape == "washer" or getattr(self.goal, "on", None) or \
+                (self.p.shape == "nut" and float(self.p.across_flats) < 0.030):
+            return v
+        return retime(v, kind)
 
     def g_free_cmd(self) -> float:
         return float(getattr(self, "g_pre", getattr(self, "g_free", OPEN_MAX)))
@@ -490,7 +537,10 @@ class _Skill(PhaseExpert):
                 if "square" not in self._mem:  # up 8 cm (to 34 cm at least) as it turns: the fingers sweep
                     self._mem["square"] = self._square_spot(s, first_fn(s)[1])  # clear of a bolt left in its hole
                 return self._mem["square"], first_fn(s)[1]
-            out.append(Move(R + "square", target, grip, vmax=0.15, tol_pos=0.02, tol_rot=0.15, max_steps=150))
+            sq = Move(R + "square", target, grip, vmax=0.15, tol_pos=0.02, tol_rot=0.15, max_steps=150)
+            if SIM_FAST_TURN:  # (the wrist-bound turn back from a horizontal approach, rising 8 cm, the hand slow)
+                sq.wmax, sq.fast_turn = SIM_SQUARE_W, True
+            out.append(sq)
 
         def over(s):
             """Above the first target at a height whose fingertips clear the block (24 cm over its top),
@@ -505,7 +555,7 @@ class _Skill(PhaseExpert):
                 self._mem["over"] = ((np.array([t[0], t[1], max(p[2], hi)]), Rt) if (t[2] < hi and near and far)
                                      else (p.copy(), Rn))
             return self._mem["over"]
-        out.append(Move(R + "over", over, grip, vmax=FAST, tol_pos=0.01, tol_rot=0.08, max_steps=200))
+        out.append(Move(R + "over", over, grip, vmax=self.rt(FAST, "transit"), tol_pos=0.01, tol_rot=0.08, max_steps=200))
         return out
 
     def phases_for(self, sim):  # pragma: no cover
@@ -527,7 +577,7 @@ class SeatNut(_Skill):
     def phases_for(self, sim):
         af, t = self.p.across_flats, self.p.thickness
         self.g_pre = open_cmd(af)
-        fast, slow = FAST, 0.08
+        fast, slow = self.rt(FAST, "transit"), 0.08
         held = self.held_now(sim)
         topple = []
         if not self._flat(sim) and not held and self._edge_mode(sim):
@@ -537,7 +587,7 @@ class SeatNut(_Skill):
                 Move(R + "topple_above", self._topple_above, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.05, max_steps=200),
                 Move(R + "topple_down", self._topple_down, CLOSED, vmax=slow, tol_pos=0.004, tol_rot=0.05, max_steps=100),
                 Move(R + "topple_push", self._topple_push, CLOSED, vmax=0.06, tol_pos=0.004, tol_rot=0.05, max_steps=100),
-                Move(R + "topple_up", self._topple_up, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.1, max_steps=80),
+                Move(R + "topple_up", self._topple_up, CLOSED, vmax=self.rt(0.15, "up"), tol_pos=0.01, tol_rot=0.1, max_steps=80),
                 Wait(R + "topple_settle", steps=2, grip=CLOSED),
                 Check(R + "toppled", self._toppled, on_fail=R + "topple_above", grip=CLOSED),
             ]
@@ -545,7 +595,7 @@ class SeatNut(_Skill):
             Move(R + "hover", self._hover, self.g_pre, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200),
             Move(R + "descend", self._grasp, self.g_pre, vmax=slow, tol_pos=0.003, tol_rot=0.03, max_steps=120),
             GripRamp(R + "close", CLOSED, steps=8),
-            Move(R + "lift", self._lift, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.08, max_steps=120),
+            Move(R + "lift", self._lift, CLOSED, vmax=self.rt(0.15, "lift"), tol_pos=0.01, tol_rot=0.08, max_steps=120),
             Check(R + "lifted", self._lifted, on_fail=R + "hover", grip=CLOSED),
         ]
         if held and self._in_entry(sim):  # already partly in the pocket's entry: the drop goes on from here
@@ -558,8 +608,11 @@ class SeatNut(_Skill):
             ]
         first = (self._topple_above if topple else self._hover) if not held else None
         sq = self._square(sim, first, CLOSED if topple else self.g_pre) if first is not None else []
+        carry = Move(R + "carry", self._carry, CLOSED, vmax=FAST, tol_pos=0.006, tol_rot=0.03, max_steps=250)
+        carry.fuse = False  # (core.SIM_FUSE: the carry onto the pocket starts from rest, as without fusion)
         return sq + topple + pick + [
-            Move(R + "carry", self._carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250),
+            # the carry onto the pocket keeps its speed (the nut's seat; S3 retimes only the moves before it)
+            carry,
             Move(R + "preplace", self._preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=80),
             Move(P + "drop", self._drop, CLOSED, vmax=0.04, tol_pos=0.0015, tol_rot=0.03, max_steps=100),
             GripRamp(P + "release", self.g_pre, steps=5),
@@ -838,15 +891,15 @@ class SeatNut(_Skill):
     def _edge_phases(self, sim):
         g = open_cmd(self._edge_width(sim))
         self.g_pre = g
-        fast, slow = FAST, 0.08
+        fast, slow = self.rt(FAST, "transit"), 0.08
         return [
             Move(R + "edge_hover", self._edge_hover, g, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200),
             Move(R + "edge_descend", self._edge_grasp, g, vmax=slow, tol_pos=0.003, tol_rot=0.03, max_steps=120),
             GripRamp(R + "edge_close", CLOSED, steps=8),
-            Move(R + "lift", self._lift, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.08, max_steps=120),
+            Move(R + "lift", self._lift, CLOSED, vmax=self.rt(0.15, "lift"), tol_pos=0.01, tol_rot=0.08, max_steps=120),
             Check(R + "lifted", self._edge_lifted, on_fail=R + "edge_hover", grip=CLOSED),
             Move(R + "turn", self._edge_turn, CLOSED, vmax=0.12, tol_pos=0.01, tol_rot=0.05, max_steps=200),
-            Move(R + "carry", self._edge_carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250),
+            Move(R + "carry", self._edge_carry, CLOSED, vmax=FAST, tol_pos=0.006, tol_rot=0.03, max_steps=250),
             Move(R + "preplace", self._edge_preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=80),
             Move(P + "drop", self._edge_drop, CLOSED, vmax=0.04, tol_pos=0.0015, tol_rot=0.03, max_steps=100),
             GripRamp(P + "release", g, steps=5),
@@ -976,18 +1029,24 @@ class InsertBolt(_Skill):
             # the push-over (robot side); use it once the stand-up picks a camera-clear wrist yaw.
             regrasp = rg.pick.phases() + rg._stand_up_phases()
         if start != "lying":
+            sf = SIM_FAST_TURN
             push = [
-                Move(R + "push_turn", self._push_turn_spot, CLOSED, vmax=0.1, tol_pos=0.02, tol_rot=0.12, max_steps=120),
+                Move(R + "push_turn", self._push_turn_spot, CLOSED, vmax=SIM_PUSH_TURN_V if sf else 0.1, tol_pos=0.02,
+                     tol_rot=0.12, max_steps=120),
                 Move(R + "push_above", self._push_above, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.05, max_steps=200),
-                Move(R + "push_down", self._push_down, CLOSED, vmax=slow, tol_pos=0.004, tol_rot=0.05, max_steps=100),
+                Move(R + "push_down", self._push_down, CLOSED, vmax=SIM_PUSH_DOWN_V if sf else slow, tol_pos=0.004,
+                     tol_rot=0.05, max_steps=100),
                 Move(R + "push", self._push, CLOSED, vmax=0.08, tol_pos=0.004, tol_rot=0.05, max_steps=100),
-                Move(R + "push_up", self._push_up, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.1, max_steps=80),
+                Move(R + "push_up", self._push_up, CLOSED, vmax=SIM_PUSH_UP_V if sf else 0.15, tol_pos=0.01,
+                     tol_rot=0.1, max_steps=80),
                 Wait(R + "push_settle", steps=2, grip=CLOSED),
                 Check(R + "pushed_over", self._pushed, on_fail=R + "push_turn", grip=CLOSED),
             ]
         sq = [] if regrasp else self._square(sim, self._push_above if push else self._hover,
                                              CLOSED if push else self.g_pre)
         return sq + regrasp + push + [
+            # the hover over the bolt and its lift keep their speeds: the head grip they lead to sets the bolt's tilt
+            # in the bore (rc_eval: bnf Q -0.06, ins Q -0.02 with them retimed)
             Move(R + "hover", self._hover, self.g_pre, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200),
             Move(R + "descend", self._grasp, self.g_pre, vmax=slow, tol_pos=GRASP_TOL_POS, tol_rot=GRASP_TOL_ROT,
                  max_steps=120),
@@ -996,6 +1055,7 @@ class InsertBolt(_Skill):
             Check(R + "lifted", self._lifted, on_fail=R + "hover", grip=CLOSED),
             *self._turn_phases(fast),
             Check(R + "held_turn", self._held, on_fail=R + "hover", grip=CLOSED),
+            # the carry onto the bore keeps its speed (the bolt hangs from its head grip into the pre-place)
             Move(R + "carry", self._carry, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.03, max_steps=250),
             Move(R + "preplace", self._preplace, CLOSED, vmax=0.05, tol_pos=0.0015, tol_rot=0.02, max_steps=100),
             Check(R + "held_preplace", self._held, on_fail=R + "hover", grip=CLOSED),
@@ -1019,7 +1079,7 @@ class InsertBolt(_Skill):
         if held and self._in_entry(sim):  # already partly in the bore's entry: the drop goes on from here
             return self._place_phases()
         side = [] if held else [
-            Move(R + "side_back", lambda s: self._side_pose(s, 0.08), self.g_pre, vmax=0.3, tol_pos=0.005,
+            Move(R + "side_back", lambda s: self._side_pose(s, 0.08), self.g_pre, vmax=self.rt(0.3, "transit"), tol_pos=0.005,
                  tol_rot=0.04, max_steps=250),
             Move(R + "side_in", lambda s: self._side_pose(s, 0.0), self.g_pre, vmax=0.05, tol_pos=0.002,
                  tol_rot=0.03, max_steps=120),
@@ -1214,13 +1274,19 @@ class InsertBolt(_Skill):
         """The push heading taken where the hand is (raised to 30 cm at least) before travelling: the push
         heading is the grasp's, often half a turn from the hand's, and turning that while travelling fast
         overshot the TCP to 0.61 m/s (bolt_and_nut in_hand seed 4)."""
-        Rt = self._push_above(sim)[1]
+        above, Rt = self._push_above(sim)
         if "push_turn" not in self._mem:
             p, Rs = _site(sim)
-            # near top-down: a yaw in place; else (a stand-up left the hand tilted or pointing up) where the
-            # turned wrist keeps inside the safety box and off its singularity, as the square turn
-            self._mem["push_turn"] = (np.array([p[0], p[1], max(p[2], 0.30)]) if Rs[2, 2] < -0.8
+            # near top-down: a yaw in place (SIM_FAST_TURN: while travelling at that height to above the push
+            # start); else (a stand-up left the hand tilted or pointing up) where the turned wrist keeps inside the
+            # safety box and off its singularity, as the square turn
+            xy = above[:2] if SIM_FAST_TURN else p[:2]
+            flat = Rs[2, 2] < -0.8
+            self._mem["push_turn"] = (np.array([xy[0], xy[1], max(p[2], 0.30)]) if flat
                                       else self._square_spot(sim, Rt, rise=0.05, z_min=0.30))
+            ph = self.phases[self.i] if self.i < len(self.phases) else None
+            if SIM_FAST_TURN and not flat and ph is not None and ph.name == R + "push_turn":
+                ph.vmax = 0.1  # a turn from a tilted hand swings the flange (0.48 m/s measured at 0.1): base speed
         return self._mem["push_turn"], Rt
 
     def _push_h(self) -> float:
@@ -1286,7 +1352,8 @@ class InsertBolt(_Skill):
     def _lift(self, sim):
         if "lift" not in self._mem:
             p, R = _site(sim)
-            self._mem["lift"] = (np.array([p[0], p[1], max(p[2] + 0.12, 0.34)]), down_R(self._mem.get("gyaw", 0.0)))
+            z = p[2] + SIM_LIFT_RISE if SIM_FAST_TURN else max(p[2] + 0.12, 0.34)
+            self._mem["lift"] = (np.array([p[0], p[1], z]), down_R(self._mem.get("gyaw", 0.0)))
         return self._mem["lift"]
 
     def _lifted(self, sim) -> bool:
@@ -1417,7 +1484,8 @@ class InsertBolt(_Skill):
         if self.TURN_MODE == "in_transit":
             return [Move(R + "turn_carry", self._turn_carry, CLOSED, vmax=0.25, wmax=1.2, tol_pos=0.01,
                          tol_rot=0.05, max_steps=300)]
-        turn = Move(R + "turn", self._turn, CLOSED, vmax=0.15, wmax=1.5, tol_pos=0.01, tol_rot=0.05, max_steps=200)
+        v, w = (SIM_TURN_V, SIM_TURN_W) if SIM_FAST_TURN else (0.15, 1.5)
+        turn = Move(R + "turn", self._turn, CLOSED, vmax=v, wmax=w, tol_pos=0.01, tol_rot=0.05, max_steps=200)
         turn.fast_turn = True  # a turn in place over the pick, the hand slow: the wrist may turn at 1.5 rad/s
         return [turn]
 
@@ -1513,8 +1581,9 @@ class WasherOverHole(_Skill):
             Move(R + "lift", self._lift, self.g_carry, vmax=0.12, tol_pos=0.01, tol_rot=0.08, max_steps=120),
             Check(R + "lifted", self._lifted, on_fail=R + "hover", grip=self.g_carry),
         ]
-        return pick + [
-            Move(R + "carry", self._carry, self.g_carry, vmax=fast, tol_pos=0.004, tol_rot=0.03, max_steps=250),
+        carry = Move(R + "carry", self._carry, self.g_carry, vmax=fast, tol_pos=0.004, tol_rot=0.03, max_steps=250)
+        out = pick + [
+            carry,
             Check(R + "held", self._held, on_fail=R + "hover", grip=self.g_carry),
             Move(R + "preplace", self._preplace, self.g_carry, vmax=0.03, tol_pos=0.0006, tol_rot=0.02, max_steps=120),
             Move(P + "drop", self._drop, self.g_carry, vmax=0.02, tol_pos=0.0006, tol_rot=0.02, max_steps=120),
@@ -1523,6 +1592,9 @@ class WasherOverHole(_Skill):
             Recover(P + "recover"),
             Move(P + "retreat", self._retreat, self.g_free, vmax=0.12, tol_pos=0.01, tol_rot=0.1, max_steps=100),
         ]
+        for ph in out:
+            ph.fuse = False  # a washer goal's moves are never fused (core.SIM_FUSE)
+        return out
 
     def _yaw(self, sim) -> float:
         """Finger heading for the pick: the current one if its pads are clear of the fixture and the other

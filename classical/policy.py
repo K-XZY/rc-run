@@ -176,6 +176,14 @@ class ClassicalPolicy:
     # stay off the block's top edge. Real arm only; in simulation the module's own values are kept.
     REAL_TRAY_BLOCK_CLEAR = 0.02
     REAL_TRAY_BLOCK_CLEAR_FLAT = 0.035
+    # Simulation only: the expert's free moves (transits, lifts and carries of bolts and nuts, retreats) at the
+    # retimed speeds of scripted.core.RETIME. Off on the real arm, which keeps the expert's own timings.
+    SIM_FAST = True    # (guarded: washer goals, bolts through washers, small nuts and goal-final moves keep their timings)
+    # Simulation only: consecutive free moves fused into one path (scripted.core.SIM_FUSE). Off on the real arm.
+    SIM_FUSE = True    # (only high free-space corners: lift -> carry, square -> over; no washer goal)
+    # Simulation only: InsertBolt's lift, head-up turn and push-over free moves retimed (scripted.skills_fixture.
+    # SIM_FAST_TURN). Off on the real arm, which keeps the expert's own timings.
+    SIM_FAST_TURN = False   # cand-k-sort: S5 off (net 0 on the farm gate)
 
     def __init__(self, chunk: int = 16, verbose: bool = False, resync: str = "perc", look: bool = True,
                  hover_refine: bool = True, refine_twice: bool = True, reyaw: bool = False,
@@ -226,10 +234,12 @@ class ClassicalPolicy:
         self.refined: dict[str, int] = {}
         self.descend_steps: dict[str, int] = {}
         self._prev_phase = ""       # the expert phase of the step before (a descent starts when it changes)
+        self.tcp_caps, self.tcp_peak = 0, 0.0
         self.pending_refine: str | None = None
         self.refines: list[dict] = []
         self.unwinds = 0
         self.real = False
+        self.maybe_real = False
         self._deferred = None       # (dq, g, expert): the first move after a grip phase, held for the real hand
         self._dwell_on = None       # decided at the first call with a twin: real mode or an unlike hand
         self.dwell_unlike = None
@@ -390,7 +400,13 @@ class ClassicalPolicy:
             # real arm (perception's sim/real detector, decided once at step 0): the goal views are photos taken
             # at another time, so the goal-view check and fallback stay off; the parser alone sets the task
             self.real = bool(getattr(self.scene, "real", False))
+            # sim-only speed-ups need BOTH real cues absent: a real scene with one cue missed must not run them
+            self.maybe_real = bool(getattr(self.scene, "maybe_real", False)) or self.real
             self._tray_clear(self.real)
+            self._sim_fast(self.maybe_real)
+            self._sim_fast_turn(self.maybe_real)
+            self._sim_grip(self.maybe_real)
+            self._sim_sort(self.maybe_real)
             if self.real:
                 self.crosscheck = False
                 self.diag.append({"real": True})
@@ -405,6 +421,11 @@ class ClassicalPolicy:
             # view); the hover refines set each grasp from the step-0 estimate instead
             if self.use_look and not self.real:
                 self.look_state = "go"
+        if self._oracle is not None:   # (privileged eval modes: no perception, so never the real arm)
+            self._sim_fast(False)
+            self._sim_fast_turn(False)
+            self._sim_grip(False)
+            self._sim_sort(False)
         from scripted import make_expert
         from governor import Governor
         self.expert = make_expert(self.twin.sim)
@@ -682,6 +703,11 @@ class ClassicalPolicy:
         t0 = time.perf_counter()
         try:
             return self._act(env)
+        except Exception as exc:
+            # counted and logged (the server turns it into a held step; an evaluator sees act_errors / the header)
+            self.act_errors = getattr(self, "act_errors", 0) + 1
+            self.diag.append({"step": env.get("step"), "act_error": f"{type(exc).__name__}: {exc}"[:200]})
+            raise
         finally:
             if env.get("episode_id") == self.episode_id:
                 self.t_act = getattr(self, "t_act", 0.0) + (time.perf_counter() - t0)
@@ -870,6 +896,7 @@ class ClassicalPolicy:
                     self.pending_refine = part
                     dq = guard_dq(self.twin.sim, np.asarray(dq, float))
                     dq, _info = self.gov.limit(np.asarray(self.twin.env.target, float)[:6], dq)
+                    dq = self._tcp_cap(dq)
                     dq = np.clip(dq, -MAX_DQ, MAX_DQ)
                     g = float(np.clip(g, 0.0, 1.0))
                     self.twin.step(dq, g)
@@ -878,6 +905,7 @@ class ClassicalPolicy:
                     break
             dq = guard_dq(self.twin.sim, np.asarray(dq, float))
             dq, _info = self.gov.limit(np.asarray(self.twin.env.target, float)[:6], dq)
+            dq = self._tcp_cap(dq)
             dq = np.clip(dq, -MAX_DQ, MAX_DQ)
             g = float(np.clip(g, 0.0, 1.0))
             if self._fgov_on:
@@ -910,6 +938,78 @@ class ClassicalPolicy:
             ClassicalPolicy._tray_clear_default = {n: float(getattr(_st, n)) for n in names}
         for n in names:
             setattr(_st, n, float(getattr(self, "REAL_" + n)) if real else ClassicalPolicy._tray_clear_default[n])
+
+    def _sim_fast(self, real: bool) -> None:
+        """Simulation: the expert's free moves retimed (scripted.core.SIM_RETIME). The real arm, and every pipeline
+        that does not build this policy (datagen), keep the expert's own timings."""
+        from scripted import core as _core
+        _core.SIM_RETIME = bool(self.SIM_FAST) and not real
+        _core.SIM_FUSE = bool(self.SIM_FUSE) and not real
+
+    def _sim_fast_turn(self, real: bool) -> None:
+        """Simulation: InsertBolt's turn, lift and push-over moves retimed (scripted.skills_fixture.SIM_FAST_TURN). The
+        real arm, and every pipeline that does not build this policy (datagen), keep the expert's own timings."""
+        import scripted.skills_fixture as _sf
+        _sf.SIM_FAST_TURN = bool(self.SIM_FAST_TURN) and not real
+
+    # Simulation-only gripper timing of the expert (scripted.core, off by default): on when the arm is not real, so the
+    # real arm runs the expert's own timings exactly.
+    SIM_GRIP = False   # cand-k-sort: S2 off (net-lost flips on the farm gate)
+    SIM_FAST_FLAGS = ("SIM_GRIP_SETTLED", "SIM_GRIP_CLEAR", "SIM_GRIP_PRECLOSE")
+
+    # Simulation only (the scene is not the real cell): the expert's faster tray-sort transit and grasp descent
+    # (scripted.skills_tray.SORT_FAST). The real arm keeps the expert's own timings.
+    SIM_SORT = True
+
+    def _sim_sort(self, real: bool) -> None:
+        import scripted.skills_tray as _st
+        if hasattr(_st, "SORT_FAST"):
+            _st.SORT_FAST = bool(self.SIM_SORT) and not real
+
+    # Simulation only: a TCP speed guard. The engine's protective stop measures the gripper TCP's speed (0.6 m/s); the
+    # governor caps tool0 at 0.45 m/s on the commanded step alone, but a wrist turn and a lagging arm catching up still
+    # reached 0.607 m/s at the TCP under stress (bolt_to_tray s20). From the twin's arm velocity (the twin tracks the
+    # real arm), the step is scaled down from TCP_SOFT and held (target frozen) from TCP_HARD. Off on the real arm.
+    TCP_SOFT = 0.40
+    TCP_HARD = 0.48
+    TCP_CMD_CAP = 0.36   # m/s: the commanded step's TCP speed (the servo overshoots the command by up to ~30%)
+
+    TCP_GUARD_TRAY_ONLY = True   # cand-k-sort: the guard acts only in episodes with a tray goal (where SORT_FAST
+                                 # runs), so every other episode stays action-identical to cand-k-slow
+
+    def _tcp_cap(self, dq):
+        if self.real or getattr(self, "maybe_real", False) or not self.TCP_HARD:
+            return dq
+        if self.TCP_GUARD_TRAY_ONLY and not any(getattr(g, "seat", None) == "tray"
+                                                for g in getattr(self.twin.env.task, "goals", [])):
+            return dq
+        import mujoco
+        env = self.twin.env
+        m, d = env.model, env.data
+        from rc_engine import embodiment as _emb
+        jac = np.zeros((3, m.nv))   # per call: every twin model has its own nv (its parts' free joints)
+        mujoco.mj_jacSite(m, d, jac, None, m.site(_emb.GRIPPERFRAME).id)
+        dq = np.asarray(dq, float)
+        # the commanded step's own TCP speed (the governor caps tool0 only; a wrist turn adds speed at the TCP): the
+        # stress layout bolt_to_tray s20 still stopped at 0.605 m/s TCP with 0.575 at tool0 under the reactive cap alone
+        nv_arm = len(self.gov.vadr)
+        v_cmd = float(np.linalg.norm(jac[:, self.gov.vadr] @ dq[:nv_arm])) / 0.05
+        if v_cmd > self.TCP_CMD_CAP:
+            self.tcp_caps = getattr(self, "tcp_caps", 0) + 1
+            dq = dq * (self.TCP_CMD_CAP / v_cmd)
+        v_now = float(np.linalg.norm(jac @ d.qvel))
+        if v_now <= self.TCP_SOFT:
+            return dq
+        self.tcp_caps = getattr(self, "tcp_caps", 0) + 1
+        self.tcp_peak = max(getattr(self, "tcp_peak", 0.0), v_now)
+        f = max(0.0, (self.TCP_HARD - v_now) / (self.TCP_HARD - self.TCP_SOFT))
+        return np.asarray(dq, float) * f
+
+    def _sim_grip(self, real: bool) -> None:
+        import scripted.core as _core
+        for n in self.SIM_FAST_FLAGS:
+            if hasattr(_core, n):
+                setattr(_core, n, bool(self.SIM_GRIP) and not real)
 
     def _twin_step_force(self, dq, g) -> float:
         """Step the twin and return that step's mean TCP force (N); the twin's running peaks are kept."""

@@ -113,17 +113,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": f"invalid JSON: {exc}"})
         ep, step = env.get("episode_id"), env.get("step")
         t0 = time.perf_counter()
+        headers = {"X-RC-Episode-Id": str(ep), "X-RC-Step": str(step)}
         try:
             with LOCK:
                 action = STATE["policy"].act(env)
         except Exception as exc:
             traceback.print_exc()
             action = {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+            STATE["act_errors"] = STATE.get("act_errors", 0) + 1
+            # visible to an evaluator reading the reply headers (the body keeps the contract's fields only)
+            msg = f"{type(exc).__name__}: {exc}"[:200].replace("\n", " ").replace("\r", " ")
+            headers["X-RC-Act-Error"] = msg.encode("ascii", "replace").decode("ascii")
+            headers["X-RC-Act-Errors"] = str(STATE["act_errors"])
             print(f"[classical] act failed at {ep}/{step}: {type(exc).__name__}: {exc}", flush=True)
         if os.environ.get("RC_CLASSICAL_LOG"):
             print(f"[classical] {ep} {step} {1000 * (time.perf_counter() - t0):.0f} ms", flush=True)
-        self.send_json(200, {"episode_id": ep, "step": step, "action": action},
-                       {"X-RC-Episode-Id": str(ep), "X-RC-Step": str(step)})
+        self.send_json(200, {"episode_id": ep, "step": step, "action": action}, headers)
 
 
 def main():

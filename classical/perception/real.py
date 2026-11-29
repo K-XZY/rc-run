@@ -77,6 +77,10 @@ def pale_yellow_tape(img_wrist: np.ndarray) -> float:
     return float(np.mean((h >= 22) & (h <= 40) & (s >= 30) & (v >= 170)))
 
 
+MAYBE_VIOLET = 0.008   # either cue at its own threshold marks the scene "maybe real" (sim-only speed-ups off)
+MAYBE_YELLOW = 0.003
+
+
 def detect_real(images: dict) -> tuple[bool, dict]:
     """Sim-vs-real at step 0 (arm at HOME). Both cues must fire, each far above anything the simulator renders
     (613 sim frames, 4 rooms, eval-bound variation: violet max 0.0006, yellow max 0.0005; 23 real HOME frames:

@@ -34,6 +34,7 @@ from .core import (
     finger_depths,
     grip_cmd_for_gap,
     q_ref,
+    retime,
     wrap,
 )
 
@@ -282,6 +283,7 @@ class PickSkill:
         # reach the rim (closing from 25 mm wider, the tips sweep 3 mm down and the pad edges catch only the
         # rim's top: the washer then sits 20-30 deg tilted in the pinch).
         thin = self.shape == "washer" and self.part.thickness < 0.004
+        self._width = g["width"]
         self._gap = g["width"] + (PRESHAPE_THIN if thin else PRESHAPE_MARGIN)
         self.preshape = min(OPEN, grip_cmd_for_gap(self._gap))
         self.pad_d, self.tip_d = finger_depths(g["width"])
@@ -332,7 +334,27 @@ class PickSkill:
             self._yaw = self._choose_yaw(sim, g)
         self.kind = g["kind"]
         Rg = self._R(self._yaw)
-        return self._grasp_tcp(g, Rg), Rg
+        self._desc_tgt = (self._grasp_tcp(g, Rg), Rg)
+        return self._desc_tgt
+
+    def _pre_grip(self, sim) -> float:
+        """The pre-shape; with core.SIM_GRIP_PRECLOSE, over the last millimetres of the descent (latched through the
+        steady tick) the command that leaves core.PRECLOSE_CLEAR per side around the part. Not for thin washers,
+        whose fingertips sweep down into the table as the fingers close (their close starts from the pre-shape)."""
+        from . import core
+        if not core.SIM_GRIP_PRECLOSE or (self.shape == "washer" and self.part.thickness < 0.004):
+            return self.preshape
+        ph = self.ex.phases[self.ex.i] if 0 <= self.ex.i < len(self.ex.phases) else None
+        name = ph.name if ph is not None else ""
+        if not name.endswith(("pick:descend", "pick:steady")):
+            return self.preshape
+        if name.endswith("pick:descend") and ph.t == 0:
+            self._pre_near = False
+        if not getattr(self, "_pre_near", False) and core.preclose_near(sim, getattr(self, "_desc_tgt", None)):
+            self._pre_near = True
+        if getattr(self, "_pre_near", False):
+            return min(self.preshape, core.grip_cmd_for_gap(self._width + 2.0 * core.PRECLOSE_CLEAR))
+        return self.preshape
 
     def _lift(self, sim):
         ph = self.ex.phases[self.ex.i]
@@ -395,7 +417,7 @@ class PickSkill:
         P = self.prefix
 
         def pre(_sim):
-            return self.preshape
+            return self._pre_grip(_sim)
 
         hover = MoveTo(P + "pick:hover", self._hover, OPEN, vmax=0.45, tol_pos=0.008, tol_rot=0.05, max_steps=200)
         # The fingertip height matters to the millimetre on thin parts (an M12 washer is 2.5 mm thick).
@@ -409,13 +431,16 @@ class PickSkill:
         hover.grip_fn = descend.grip_fn = steady.grip_fn = pre
         # A joint-space transit (MoveJTo) before the hover was tried for far spread starts: its IK
         # solutions put the arm where the later lift stalled (washer picks fell from 100 % to 75 %).
+        lift = MoveTo(P + "pick:lift", self._lift, CLOSED,
+                      vmax=retime(0.15, "lift") if self.shape == "bolt" else 0.15,
+                      tol_pos=0.01, tol_rot=0.08, max_steps=150, grip_fn=self.hold)
+        lift.fuse = self.shape != "washer"  # (core.SIM_FUSE: a washer's lift ends on its target)
         return [
             hover,
             descend,
             steady,
             Grip(P + "pick:close", CLOSED, min_steps=8, max_steps=40, value_fn=self._squeeze),
             Check(P + "pick:grasped", self._closed_on_part, on_fail=P + "pick:hover", grip_fn=self.hold),
-            MoveTo(P + "pick:lift", self._lift, CLOSED, vmax=0.15, tol_pos=0.01, tol_rot=0.08, max_steps=150,
-                   grip_fn=self.hold),
+            lift,  # (a nut or a washer keeps the slow lift: a small nut slipped out on the retimed one, tg028 s14)
             Check(P + "pick:held", self._record, on_fail=P + "pick:hover", grip=OPEN),
         ]

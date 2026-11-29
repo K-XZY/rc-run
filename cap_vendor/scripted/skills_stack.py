@@ -165,11 +165,14 @@ class LevelPlace:
     def phases(self):
         P, PR, hold = self.P, self.P_reo, self.reo.hold
         f = self.fast
+        carry = MoveTo(PR + "carry", self._carry, CLOSED, vmax=0.25, wmax=1.0, tol_pos=0.02, tol_rot=0.08,
+                       max_steps=300, grip_fn=hold)
+        above = MoveTo(PR + "above:carry", self._above, CLOSED, vmax=0.15, wmax=1.0, tol_pos=0.004, tol_rot=0.04,
+                       max_steps=100, grip_fn=hold)  # straight over the bolt first, then a slow vertical approach
+        carry.fuse = above.fuse = False  # a washer is carried as it is (core.SIM_FUSE)
         return [
-            MoveTo(PR + "carry", self._carry, CLOSED, vmax=0.25, wmax=1.0, tol_pos=0.02, tol_rot=0.08,
-                   max_steps=300, grip_fn=hold),
-            MoveTo(PR + "above:carry", self._above, CLOSED, vmax=0.15, wmax=1.0, tol_pos=0.004, tol_rot=0.04,
-                   max_steps=100, grip_fn=hold),  # straight over the bolt first, then a slow vertical approach
+            carry,
+            above,
             # Hover and drop at 0.06 m/s with gain 1 (the target steps the whole remaining error, capped by vmax):
             # the core ends a phase after 3 ticks of |dq| < 2 mrad (rule 14), which cut the 0.03 m/s approach
             # and its slow final convergence short, so the drop started off-centre (tg019 spread 37/40 -> 8/11)

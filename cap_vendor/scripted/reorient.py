@@ -48,7 +48,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .core import (CLOSED, OPEN, Check, Grip, MoveJTo, MoveTo, Wait, down_R, finger_depths, measured_q, q_ref,
-                   wrap)
+                   retime, wrap)
 from .pick import LIFT_Z, PickSkill, lowest_z, main_axis, part_of, start_state
 
 CARRY_Z = LIFT_Z
@@ -488,7 +488,7 @@ class Reorient:
             Grip(P + "stage:release", OPEN, min_steps=6, max_steps=30),
             Wait(P + "stage:settle", 4, OPEN),
             MoveTo(P + "stage:backoff", self._backoff, OPEN, vmax=0.08, tol_pos=0.006, tol_rot=0.1, max_steps=100),
-            MoveTo(P + "stage:rise", self._rise, OPEN, vmax=0.20, tol_pos=0.01, tol_rot=0.2, max_steps=120),
+            MoveTo(P + "stage:rise", self._rise, OPEN, vmax=retime(0.20, "up"), tol_pos=0.01, tol_rot=0.2, max_steps=120),
         ]
 
     # ------------------------------------------------------------ nut: topple it flat
@@ -523,13 +523,13 @@ class Reorient:
     def _topple_phases(self):
         P = self.P
         return [
-            MoveTo(P + "topple:hover", lambda s: self._topple_pose(s, 0.0, 0.10), CLOSED, vmax=0.3,
+            MoveTo(P + "topple:hover", lambda s: self._topple_pose(s, 0.0, 0.10), CLOSED, vmax=retime(0.3, "transit"),
                    tol_pos=0.006, tol_rot=0.05, max_steps=200),
             MoveTo(P + "topple:down", lambda s: self._topple_pose(s, 0.0, 0.0), CLOSED, vmax=0.08,
                    tol_pos=0.002, tol_rot=0.03, max_steps=100),
             MoveTo(P + "topple:push", lambda s: self._topple_pose(s, 1.0, 0.0), CLOSED, vmax=0.05,
                    tol_pos=0.002, tol_rot=0.03, max_steps=120),
-            MoveTo(P + "topple:up", lambda s: self._topple_pose(s, 1.0, 0.10), OPEN, vmax=0.15,
+            MoveTo(P + "topple:up", lambda s: self._topple_pose(s, 1.0, 0.10), OPEN, vmax=retime(0.15, "up"),
                    tol_pos=0.006, tol_rot=0.05, max_steps=100),
         ]
 
@@ -568,6 +568,9 @@ class Reorient:
             Check(P + "held", self.still_held, on_fail=(self.repick or self.pick).prefix + "pick:hover",
                   grip_fn=self.hold),
         ]
+        if self.gentle:  # a precision seat or a thin washer: carried and lowered as it is (core.SIM_FUSE)
+            for ph in out[-3:-1]:
+                ph.fuse = False
         return out
 
 

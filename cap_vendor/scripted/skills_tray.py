@@ -20,17 +20,38 @@ fingers out along the approach; retreat up. A bolt already held head down (picke
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from typing import Callable
 
 import numpy as np
 
 from .core import (OPEN, CLOSED, TABLE_GUARD, ZERO, Check, Grip, MoveTo, Phase, Wait, down_R, finger_depths,
-                   gripper_meas, hold_dq, q_ref, wrap)
+                   gripper_meas, hold_dq, measured_q, q_ref, rot_err, wrap)
 from .pick import LIFT_Z, lowest_z, main_axis, part_of
 
 RELEASE_GAP = 0.010
 STAND_GAP = 0.006
+
+# Faster sort transit (sort_phases), simulation only. Off by default: the datagen experts and the real arm keep the
+# timings below. classical.policy.ClassicalPolicy turns it on when the scene is not the real cell. With it on:
+# the lift is faster and only as high as the carry needs (the held part's lowest point SORT_FAST_CLEAR over the
+# fixture block's top, instead of the 0.36 m carry height), and the part is let go from that height over the slot
+# (SORT_FAST_HIGH; it falls 10-15 cm into the tray), with no descent, drop or stop over the tray. The hand then never
+# comes near the block: the release's finger-on-block contact (40-75 N) is gone. SORT_FAST_HIGH = False instead goes
+# straight down to the usual release point once the hand is over the slot: at the carry's speed the closed fingers
+# of an M33 washer or M36 nut struck the block (250-410 N), and it was slower.
+SORT_FAST = False
+SORT_FAST_LIFT_V = 0.30      # m/s (the pick's own lift: 0.15)
+SORT_FAST_CLEAR = 0.03       # m: the held part's lowest point over the block top during the carry (and the release)
+SORT_FAST_LATCH = 0.006      # m: (HIGH off) the carry goes down once the hand is this close to its spot over the slot
+SORT_FAST_HIGH = True        # the part is let go from the carry height over the slot
+# ... and the grasp descent at SORT_FAST_DESCENT_V (0: off) between its first 10 steps (the policy's second wrist
+# refine is at descent step 10: its view is unchanged) and the last SORT_FAST_NEAR to the grasp (the pick's 0.08 m/s)
+SORT_FAST_DESCENT_V = 0.20   # m/s
+# The fast descent and lift only for parts lying flat: a leaning bolt is picked against the block's face, where the
+# fast descent hit the block (btt s20 under stress: 155 N, a 0.54 m/s spring-back, the grasp lost, step limit)
+SORT_FAST_PICK_STARTS = ("bolt_lying", "nut_flat", "washer_flat")
+SORT_FAST_NEAR = 0.035       # m
 
 
 def _slot_xy(sim, goal) -> np.ndarray:
@@ -364,7 +385,11 @@ class OpenUntil(Phase):
     open_to: float = OPEN - 0.06
 
     def step(self, ex, sim):
-        done = gripper_meas(sim) >= self.open_to
+        from . import core
+        g = gripper_meas(sim)
+        done = g >= self.open_to
+        if core.release_early(self, ex, sim) and core.pads_clear(self, g) and not done:
+            done = True  # (b) the pads are off the part; the moves after the release keep the hand opening
         return (ZERO.copy() if done else hold_dq(self, ex, sim)), OPEN, done
 
 
@@ -415,6 +440,40 @@ def no_pause(phases):
 
 
 @dataclass
+class FastDescend(MoveTo):
+    """MoveTo at v_fast (when above vmax) from its slow_steps-th step until the last `near` metres to the target."""
+    v_fast: float = 0.0
+    slow_steps: int = 10
+    near: float = 0.03
+    _last: object = field(default=None, init=False)
+
+    def reset(self):
+        super().reset()
+        self._last = None
+
+    @classmethod
+    def of(cls, x: MoveTo, **kw) -> "FastDescend":
+        return cls(**{f.name: getattr(x, f.name) for f in fields(x) if f.init}, **kw)
+
+    def step(self, ex, sim):
+        fast = False
+        if self.v_fast > self.vmax and self.t >= self.slow_steps and self._last is not None:
+            p, _R = ex.kin.fk(q_ref(sim, ex.ref))
+            fast = float(np.linalg.norm(self._last - p)) > self.near
+        fn, v0 = self.target_fn, self.vmax
+
+        def tf(s):
+            pos, R = fn(s)
+            self._last = np.array(pos, float)
+            return pos, R
+        self.target_fn, self.vmax = tf, (self.v_fast if fast else v0)
+        try:
+            return super().step(ex, sim)
+        finally:
+            self.target_fn, self.vmax = fn, v0
+
+
+@dataclass
 class MoveUntil(MoveTo):
     """MoveTo that also ends as soon as done_fn(sim) holds (dq = 0 on that step)."""
     done_fn: Callable = None
@@ -455,10 +514,24 @@ def sort_phases(ex, sim, goal, prefix: str = "g0:"):
     hanging plumb), fingertips kept 4 mm over the walls, release."""
     from .reorient import Canon, Reorient, StraightPlace
     tray = sim.env.seats["tray"]
+    fast = SORT_FAST
+
+    def release_z(s, q) -> float:
+        """The held part's lowest point at the release (hand at joints q): 1 cm over the floor (6 mm for a bolt
+        hanging plumb), but no lower than keeps the fingertips 4 mm over the walls."""
+        p, _R = ex.kin.fk(q)
+        low = lowest_z(s, goal.part)
+        hanging = part_of(s, goal.part).shape == "bolt" and abs(float(main_axis(s, goal.part)[2])) > 0.97
+        want = tray.floor_z + (0.006 if hanging else RELEASE_GAP)
+        width = reo.pick.held.width if reo.pick.held else 0.03
+        tips_ok = tray.top_z + 0.004 + finger_depths(width)[1] - (p[2] - low)  # lowest z keeping tips over walls
+        return max(want, tips_ok)
 
     def hover(s):
         xy = _away_from_block(tray, _slot_xy(s, goal), s, goal.part)
-        return np.array([xy[0], xy[1], tray.floor_z + HOVER_FLAT]), _tray_heading(tray)
+        # fast: the hover is the release point itself (measured hand: lag-free, else it moves with the descent)
+        z = release_z(s, measured_q(s)) if fast else tray.floor_z + HOVER_FLAT
+        return np.array([xy[0], xy[1], z]), _tray_heading(tray)
 
     def axis(s):
         return hover(s)[0], np.array([0.0, 0.0, -1.0])
@@ -466,16 +539,69 @@ def sort_phases(ex, sim, goal, prefix: str = "g0:"):
     reo = Reorient(ex, sim, goal.part, Canon("as_grasped"), hover, prefix)
 
     def depth(s):
-        p, _R = reo.ex.kin.fk(q_ref(s, reo.ex.ref))
-        low = lowest_z(s, goal.part)
-        hanging = part_of(s, goal.part).shape == "bolt" and abs(float(main_axis(s, goal.part)[2])) > 0.97
-        want = tray.floor_z + (0.006 if hanging else RELEASE_GAP)
-        width = reo.pick.held.width if reo.pick.held else 0.03
-        tips_ok = tray.top_z + 0.004 + finger_depths(width)[1] - (p[2] - low)  # lowest z keeping tips over walls
-        return (tray.floor_z + HOVER_FLAT) - max(want, tips_ok)
+        return (tray.floor_z + HOVER_FLAT) - release_z(s, q_ref(s, ex.ref))
 
     place = StraightPlace(ex, sim, goal.part, reo, axis, depth, prefix)
-    return no_pause(reo.phases() + place.phases()), reo
+    phases = no_pause(reo.phases() + place.phases())
+    if fast:
+        phases = _sort_fast(ex, goal, tray, reo, phases)
+    return phases, reo
+
+
+def _sort_fast(ex, goal, tray, reo, phases):
+    """SORT_FAST (simulation): the sort's lift, carry and release approach, faster (module note at SORT_FAST)."""
+    from rc_engine.tasks.fixture import BLOCK_TOP_Z
+    st: dict = {}
+
+    def clear_z(s) -> float:
+        """TCP height that keeps the held part's lowest point SORT_FAST_CLEAR over the block top."""
+        pm, _R = ex.kin.fk(measured_q(s))
+        hang = min(0.25, float(pm[2]) - lowest_z(s, goal.part))
+        return BLOCK_TOP_Z + SORT_FAST_CLEAR + hang
+
+    def lift(s):
+        if ex.phases[ex.i].t == 0 or "lift" not in st:
+            p, R = ex.kin.fk(q_ref(s, ex.ref))
+            st["lift"] = (np.array([p[0], p[1], max(float(p[2]), clear_z(s) + 0.005)]), R.copy())
+        return st["lift"]
+
+    def carry(s):
+        """At the clearance height to the spot over the slot; once the hand is within SORT_FAST_LATCH of it and
+        turned (latched), straight down to the release point (the carry's own tolerance and the hover's both end
+        later, so the move does not stop over the tray)."""
+        ph = ex.phases[ex.i]
+        tgt, R = reo._carry_to_hover(s)  # the release pose (fast hover point)
+        if ph.name.endswith(":carry") and ph.t == 0:
+            st["down"] = False
+        if not st.get("down"):
+            up = np.array(tgt, float)
+            up[2] = max(float(up[2]), clear_z(s))
+            if SORT_FAST_HIGH:
+                return up, R
+            p, Rq = ex.kin.fk(q_ref(s, ex.ref))  # the commanded hand: the hover's own exit (5 mm) cannot come first
+            if float(np.linalg.norm(p[:2] - up[:2])) < SORT_FAST_LATCH and float(np.linalg.norm(rot_err(R, Rq))) < 0.15:
+                st["down"] = True
+            else:
+                return up, R
+        return tgt, R
+
+    out = []
+    for x in phases:
+        n = x.name
+        flat = str(getattr(reo, "start", "")) in SORT_FAST_PICK_STARTS
+        if type(x) is MoveTo and n.endswith("pick:descend") and n.startswith(reo.P) and SORT_FAST_DESCENT_V > 0:
+            if flat:   # a leaning or standing part is picked at the block or off its head: base descent
+                x = FastDescend.of(x, v_fast=SORT_FAST_DESCENT_V, slow_steps=10, near=SORT_FAST_NEAR)
+        elif isinstance(x, MoveTo) and n.endswith("pick:lift") and n.startswith(reo.P) and not flat:
+            pass       # base lift for a leaning or standing pick (it starts next to the block or high on the shank)
+        elif isinstance(x, MoveTo) and n.endswith("pick:lift") and n.startswith(reo.P):
+            x.target_fn, x.vmax, x.settle = lift, SORT_FAST_LIFT_V, max(x.settle, 0.08)
+        elif isinstance(x, MoveTo) and n in (reo.P + "carry", reo.P + "hover"):
+            x.target_fn = carry
+        elif n.startswith("place:") and n.endswith((":drop", ":steady")):
+            continue  # the hover ends at the release point
+        out.append(x)
+    return out
 
 
 def stand_phases(ex, sim, goal, prefix: str = "g0:"):

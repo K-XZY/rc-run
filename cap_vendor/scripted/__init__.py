@@ -78,6 +78,10 @@ class ComposedExpert(PhaseExpert):
                 raise NotImplementedError(f"goal {goal!r}: {form} is not a tray goal")
             self.skills.append((pick, place))
             phases += pick.phases() + place.phases()
+        from .pick import part_of
+        if any(part_of(sim, g.part).shape == "washer" for g in goals):
+            for ph in phases:
+                ph.fuse = False  # a washer goal's moves are never fused (core.SIM_FUSE)
         return phases + ([Park("park")] if self._park else [])
 
 

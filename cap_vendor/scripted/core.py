@@ -101,6 +101,97 @@ STEP_FLOOR = 0.0015  # m per tick a Cartesian move keeps until it is inside its 
 IDLE_MAX = 3  # ticks without motion before a phase is ended (the rule: never still > 5 frames before success)
 LAG_MAX = 0.08  # rad of joint target ahead of the measured joint before anti-windup (cruise lag is ~0.05)
 FLANGE_SPEED_MAX = 0.40  # m/s commanded (the stop is 0.6 instantaneous; servo transients need the margin)
+# Simulation-only retiming of the free moves. Off by default: datagen and the real arm keep every speed the skills
+# set. classical.policy turns it on when the scene is not the real arm. On, the skills build these free moves with
+# the speeds in RETIME (never slower than their own): "transit" open-hand transits and the carries of bolts and nuts
+# (still under FLANGE_SPEED_MAX), "lift" a held bolt or nut off the table, "up" the push/topple exits and the stage
+# rise. Washers, every contact phase (descend, close, push, drop, release, preplace, backoff) and a goal's last moves
+# (the retreat and rise after its release, which hand the arm to the next goal) keep their speeds.
+SIM_RETIME = False
+RETIME = {"transit": 0.36, "lift": 0.25, "up": 0.25}
+
+
+# Set while the behaviour tree builds a leaf whose goal must keep base timings (scripted.bt: a fragile goal, or any
+# goal while a fragile one is still to be placed); the leaf keeps it for its own re-plans (`s3_off`).
+S3_OFF = False
+
+
+def retime(v: float, kind: str) -> float:
+    """The speed of a free move of this kind: `v`, or with SIM_RETIME the faster RETIME[kind]."""
+    return max(float(v), RETIME[kind]) if SIM_RETIME and not S3_OFF else v
+
+
+def s3_fragile(part) -> bool:
+    """A part whose goal the S3 levers leave alone: a washer, or a nut of M16 and under (across flats < 30 mm). In
+    the A/B their placements flipped whenever anything before them changed."""
+    return part.shape == "washer" or (part.shape == "nut" and float(part.across_flats) < 0.030)
+
+
+# Simulation-only fusion of consecutive free moves. Off by default (datagen, the real arm); classical.policy turns it
+# on when the scene is not the real arm. Only corners in free space are fused: a move A of FUSE_PAIRS (a lift, the
+# square turn) whose target is at least FUSE_MIN_Z high, followed (Checks skipped) by its paired move B (the carry,
+# the over move; at least FUSE_MIN_V, tolerance at least FUSE_MIN_TOL), ends FUSE_PASS short of its target instead
+# of decelerating onto it, and B starts its path at A's target rather than where the arm is (when B's path is at
+# least FUSE_MIN_PATH long, so the rounded corner is gone well before B's end): the arm rounds the corner high over
+# the table instead of stopping at it. No move that ends near a surface, part or fixture (a hover, a pre-place, a
+# descent, a drop) takes part, nor a goal's last moves (retreat, rise), any washer goal (phases with `fuse = False`,
+# classes with FUSE False), the bolt turn or the push-over.
+SIM_FUSE = False
+FUSE_PASS = 0.04
+FUSE_MIN_V = 0.15
+FUSE_MIN_TOL = 0.004
+FUSE_MIN_Z = 0.28  # m, TCP height of the corner
+FUSE_MIN_PATH = 0.12  # m, B's path from the corner to its target
+FUSE_PAIRS = {"lift": ("carry",), "square": ("over",)}
+FUSE_IN = tuple(sorted({b for bs in FUSE_PAIRS.values() for b in bs}))
+
+
+def _fuse_tick(sim) -> int:
+    return int(getattr(sim.env, "step_count", -1))
+
+
+def fuse_in_ok(ph) -> bool:
+    """`ph` may start at the previous free move's end point."""
+    return (isinstance(ph, MoveTo) and getattr(type(ph), "FUSE", True) and getattr(ph, "fuse", True)
+            and (ph.name or "").rsplit(":", 1)[-1] in FUSE_IN and float(ph.vmax) >= FUSE_MIN_V
+            and float(ph.tol_pos) >= FUSE_MIN_TOL)
+
+
+def fuse_out(ph, ex, sim, pos, dp: float, rot_ok: bool) -> bool:
+    """SIM_FUSE: True when the free move `ph` (the expert's current phase, `dp` from its target `pos`, rotation
+    inside its tolerance) hands over now; the hand-over point is left on `sim` for the next move's first step."""
+    a = (ph.name or "").rsplit(":", 1)[-1]
+    if getattr(ex, "s3_off", False):
+        return False
+    if not (SIM_FUSE and rot_ok and dp < FUSE_PASS and getattr(type(ph), "FUSE", True) and getattr(ph, "fuse", True)
+            and a in FUSE_PAIRS and float(ph.tol_pos) >= FUSE_MIN_TOL and float(pos[2]) >= FUSE_MIN_Z):
+        return False
+    nxt = None
+    for p2 in ex.phases[ex.i + 1:]:
+        if isinstance(p2, Check) or getattr(p2, "fuse_skip", False):
+            continue
+        nxt = p2
+        break
+    ok = nxt is not None and fuse_in_ok(nxt) and (nxt.name or "").rsplit(":", 1)[-1] in FUSE_PAIRS[a]
+    if ok:
+        sim._fuse_at = (np.array(pos, float), _fuse_tick(sim))
+    return ok
+
+
+def fuse_take(sim, ph, target=None):
+    """The hand-over point the free move before ended at in this same tick, if `ph` (heading for `target`) may start
+    from it (else None: `ph` starts where the arm is, as without fusion; the corner is high, in free space)."""
+    h = getattr(sim, "_fuse_at", None)
+    if h is None:
+        return None
+    sim._fuse_at = None
+    if h[1] != _fuse_tick(sim) or not fuse_in_ok(ph):
+        return None
+    if target is not None and float(np.linalg.norm(np.asarray(target, float) - h[0])) < FUSE_MIN_PATH:
+        return None
+    return h[0].copy()
+
+
 # 2F-140 finger calibration, measured on this model (gripperframe site frame): gripper command (= the
 # settled measured opening) -> inner gap between the pads (m), fingertip depth along +z (m), pad top depth.
 _GRIP_TABLE = np.array([
@@ -123,6 +214,83 @@ def grip_cmd_for_gap(gap: float) -> float:
     """Gripper command (and its settled measured opening) whose pad gap is `gap` metres."""
     t = _GRIP_TABLE[1:]
     return float(np.interp(gap, t[:, 1], t[:, 0]))
+
+
+def gap_for_grip(cmd: float) -> float:
+    """Pad gap (m) at a gripper command or measured opening (the inverse of grip_cmd_for_gap)."""
+    t = _GRIP_TABLE[1:]
+    return float(np.interp(cmd, t[:, 0], t[:, 1]))
+
+
+# Simulation-only gripper timing. Off by default: datagen and every other user of these skills keep the timings
+# below. classical/policy.py switches them on when the arm is not real (ClassicalPolicy._sim_fast), so the real arm
+# runs today's timings exactly.
+# (c) a closing Grip ends once its command is final and the measured opening has stopped (one still tick), not
+#     after min_steps or three still ticks: in simulation the fingers are at rest on the part by then.
+SIM_GRIP_SETTLED = False
+# (b) a release ends as soon as the pads are RELEASE_CLEAR per side off the part (the measured pad gap has grown by
+#     2 x RELEASE_CLEAR since the release began), not at the full opening; the phases after it keep commanding the
+#     opening, so the fingers go on opening as the hand moves off. Only staging releases and non-washer place releases
+#     with more goals to come (release_early).
+SIM_GRIP_CLEAR = False
+RELEASE_CLEAR = 0.005  # m per side
+
+
+def pads_clear(ph, g: float) -> bool:
+    """(b) The release phase `ph` has opened the pads RELEASE_CLEAR per side from where they held the part (measured
+    opening g). Its first tick records the start."""
+    if ph.t == 0 or getattr(ph, "_gap0", None) is None:
+        ph._gap0 = gap_for_grip(g)
+        return False
+    return abs(gap_for_grip(g) - ph._gap0) >= 2.0 * RELEASE_CLEAR
+
+
+def release_early(ph, ex, sim) -> bool:
+    """(b) applies to the release phase `ph` of expert `ex` (SIM_GRIP_CLEAR on): a staging release (the part is picked
+    again), or a place release of a part other than a washer when more goals are to come (scripted.bt marks the leaf,
+    `sim_more_goals`). Not the last release: the success hold starts once the part is free and at rest, however long
+    the release runs, so ending it early gains nothing, and in the perception A/B a last washer let go early was
+    pulled 35 deg off its hole by the retreat (tg030 s10). Not washers: the hole's washer is set to the millimetre."""
+    if not SIM_GRIP_CLEAR or not ph.name.endswith("release"):
+        return False
+    if "stage:" in ph.name:
+        return True
+    if not getattr(ex, "sim_more_goals", False):
+        return False
+    goal = getattr(ex, "goal", None)
+    if goal is None:
+        goals = getattr(ex, "_goals", None) or []
+        goal = goals[0] if goals else None
+    try:
+        return goal is not None and sim.env._parts[goal.part].part.shape != "washer"
+    except (AttributeError, KeyError):
+        return False
+
+
+# (a) over the last PRECLOSE_NEAR of a pick-skill grasp descent (scripted.pick; the measured TCP that close to the grasp
+#     pose along the approach and within PRECLOSE_LAT of it sideways) the fingers close from the pre-shape to
+#     PRECLOSE_CLEAR per side off the part, so the close that follows starts near the part. Not the fixture skills'
+#     ramped closes: pre-closed there (expert-only screen, 29 Nov) the bolt head grasp seated bolts worse (tg006 s11
+#     score 89.6 -> 81.4, bolt_and_nut -0.16 per episode) for 1-2 ticks saved.
+SIM_GRIP_PRECLOSE = False
+PRECLOSE_CLEAR = 0.006  # m per side
+PRECLOSE_NEAR = 0.006   # m along the approach
+PRECLOSE_LAT = 0.002    # m sideways
+
+
+def preclose_near(sim, target) -> bool:
+    """(a) The measured gripperframe is within PRECLOSE_NEAR of the grasp pose `target` = (pos, R) along its
+    approach (either side of it) and within PRECLOSE_LAT of it sideways."""
+    if not SIM_GRIP_PRECLOSE or target is None:
+        return False
+    pos, R = target
+    sid = sim.model.site(emb.GRIPPERFRAME).id
+    p = np.asarray(sim.data.site_xpos[sid], float)
+    a = np.asarray(R, float)[:, 2]
+    e = np.asarray(pos, float) - p
+    along = float(e @ a)
+    lat = float(np.linalg.norm(e - along * a))
+    return abs(along) <= PRECLOSE_NEAR and lat <= PRECLOSE_LAT
 
 
 def finger_depths(width: float) -> tuple[float, float]:
@@ -416,10 +584,11 @@ class MoveTo(Phase):
     _blocked: int = field(default=0, init=False)
     _best: float = field(default=1e9, init=False)
     _since: int = field(default=0, init=False)
+    _fc: object = field(default=None, init=False)  # SIM_FUSE: the fused start's running point (None: plain move)
 
     def reset(self):
         super().reset()
-        self._blocked, self._best, self._since = 0, 1e9, 0
+        self._blocked, self._best, self._since, self._fc = 0, 1e9, 0, None
 
     def step(self, ex, sim):
         q = q_ref(sim, ex.ref)
@@ -442,6 +611,23 @@ class MoveTo(Phase):
             ex.timeouts.append(("blocked:" if self._blocked >= 6 else "stalled:") + self.name)
             return ZERO.copy(), self.grip, True
         k = 3.0 if self.t >= self.loosen_after else 1.0
+        if SIM_FUSE:
+            if self.t == 0:
+                self._fc = fuse_take(sim, self, pos)
+            if self._fc is None and fuse_out(self, ex, sim, pos, dp, dr < k * self.tol_rot):
+                return ZERO.copy(), self.grip, True
+            if self._fc is not None:  # fused start: aim at a point running from the hand-over point to the target
+                d = np.asarray(pos, float) - self._fc
+                n, run = float(np.linalg.norm(d)), self.vmax * CONTROL_DT
+                if n <= run:
+                    self._fc = None
+                else:
+                    self._fc = self._fc + d * (run / n)
+                    da = float(np.linalg.norm(self._fc - p))
+                    max_lin = min(run + 0.003, max(self.gain * da, min(da, STEP_FLOOR)) + 1e-4)
+                    max_ang = min(self.wmax * CONTROL_DT, max(self.gain * dr, min(dr, 0.01)) + 1e-4)
+                    dq = ex.kin.ik_step(q, self._fc, R, max_lin=max_lin, max_ang=max_ang)
+                    return ex.kin.limit(q, dq), self.grip, False
         if dp < k * self.tol_pos and dr < k * self.tol_rot and lag < k * self.settle:
             return ZERO.copy(), self.grip, True
         if self.deadband and dp < 0.3 * self.tol_pos and dr < 0.3 * self.tol_rot:  # on target: wait for the arm
@@ -519,14 +705,25 @@ class Grip(Phase):
     def reset(self):
         super().reset()
         self._last, self._still = -1.0, 0
+        self._v_last = None
 
     def step(self, ex, sim):
+        v_prev = getattr(self, "_v_last", None)
         if self.value_fn is not None:
             self.value = float(self.value_fn(sim))
+        self._v_last = self.value
         g = gripper_meas(sim)
+        if self.t == 0:
+            self._g_start = g
         self._still = self._still + 1 if abs(g - self._last) < self.eps else 0
         self._last = g
         done = self.t >= self.min_steps and self._still >= 3
+        if SIM_GRIP_SETTLED and not done and self.value < g and self.t >= 2 and self._still >= 1 \
+                and v_prev is not None and abs(self.value - v_prev) < 1e-6 \
+                and abs(g - getattr(self, "_g_start", g)) > self.eps:
+            done = True  # closing, the command final (a ramped close has reached it), the fingers moved and at rest
+        if release_early(self, ex, sim) and pads_clear(self, g) and not done:
+            done = True  # the pads are off the part: the next move starts (and keeps the hand opening)
         return (ZERO.copy() if done else hold_dq(self, ex, sim)), self.value, done
 
 

@@ -338,19 +338,25 @@ class SceneEstimator:
         from .cameras import HOME_Q
         at_home = q is None or np.allclose(np.asarray(q, float), HOME_Q, atol=2e-3)
         # sim or real cell: decided once at step 0 (arm at HOME), then carried by the prior
+        maybe_real = False
         if prior is not None:
             real = bool(getattr(prior, "real", False))
+            maybe_real = bool(getattr(prior, "maybe_real", False)) or real
         elif REAL_DETECT and (q is None or np.allclose(np.asarray(q, float), HOME_Q, atol=0.03)):
-            from .real import detect_real
+            from .real import detect_real, MAYBE_VIOLET, MAYBE_YELLOW
             try:
                 real, feats = detect_real(images)
-                self.notes.append(f"real detector {feats} -> {real}")
+                # either cue alone (the real perception path still needs both): 613 sim frames reach at most
+                # violet 0.0006 / yellow 0.0005, the thresholds are 13x / 6x above that
+                maybe_real = bool(real or feats["violet"] >= MAYBE_VIOLET or feats["yellow"] >= MAYBE_YELLOW)
+                self.notes.append(f"real detector {feats} -> {real} (maybe {maybe_real})")
             except Exception as exc:  # noqa: BLE001
-                real = False
+                real, maybe_real = False, True
                 self.notes.append(f"real detector failed: {exc!r}")
         else:
             real = False
         self.real = real
+        self.maybe_real = maybe_real
         labels = self.segment({c: images[c] for c in CAMS})
         if real:
             from . import real as R
@@ -438,7 +444,7 @@ class SceneEstimator:
             self.notes.append(f"parts failed: {exc!r}")
         return SceneEstimate(fixture_xy=np.array([fx, fy]), fixture_yaw=fyaw, parts=parts,
                              cameras={c: (cams[c].t.copy(), cams[c].mujoco_quat()) for c in ("left", "right")},
-                             seconds=time.time() - t0, real=real)
+                             seconds=time.time() - t0, real=real, maybe_real=maybe_real)
 
     def _second_pass(self, cams, cyan, dets, fits, fixture):
         """Parts the wrist view located become anchors for the side cameras; then the parts only the side views
