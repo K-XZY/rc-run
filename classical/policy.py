@@ -446,8 +446,10 @@ class ClassicalPolicy:
             import scripted.bt as _bt
             if hasattr(_bt, 'LEAN_LAST_SIM'):
                 _bt.LEAN_LAST_SIM = not self.maybe_real
+            _sf.NUTTOPPLE_SIM = not self.maybe_real
             self._sim_washer_soft(self.maybe_real)
             _sf.M24SEAT_SIM = not self.maybe_real
+            _sf.STALLFIX_SIM = not self.maybe_real
             if self.real:
                 self.crosscheck = False
                 self.diag.append({'real': True})

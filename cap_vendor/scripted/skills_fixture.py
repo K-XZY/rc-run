@@ -448,6 +448,14 @@ REAL_EDGE_NEAR = 0.06
 REAL_RISE_LOW = 0.03
 REAL_RISE_NEAR = 0.08
 REAL_RISE_TO = 0.06
+SI_NUTTOPPLE = os.environ.get('RC_SI_NUTTOPPLE', '1') == '1'
+NUTTOPPLE_SIM = True
+NT_DOWN_V = 0.2
+NT_PUSH_V = 0.09
+NT_DIRECT = True
+NT_GROW = 0.025
+NT_CLEAR = 0.015
+NT_LOW = 0.1
 
 class SeatNut(_Skill):
 
@@ -475,9 +483,15 @@ class SeatNut(_Skill):
         topple = []
         if not self._flat(sim) and (not held) and self._edge_mode(sim):
             return self._square(sim, self._edge_hover, open_cmd(self._edge_width(sim))) + self._edge_phases(sim)
-        if not self._flat(sim) and (not held):
+        lean = False
+        if not self._flat(sim) and (not held) and SI_NUTTOPPLE and NUTTOPPLE_SIM:
+            lean = True
+            topple = [Move(R + 'topple_above', self._topple_above_lean, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.05, max_steps=200), Move(R + 'topple_down', self._topple_down, CLOSED, vmax=NT_DOWN_V, tol_pos=0.004, tol_rot=0.05, max_steps=100), Move(R + 'topple_push', self._topple_push, CLOSED, vmax=NT_PUSH_V, tol_pos=0.004, tol_rot=0.05, max_steps=100)]
+        elif not self._flat(sim) and (not held):
             topple = [Move(R + 'topple_above', self._topple_above, CLOSED, vmax=fast, tol_pos=0.006, tol_rot=0.05, max_steps=200), Move(R + 'topple_down', self._topple_down, CLOSED, vmax=slow, tol_pos=0.004, tol_rot=0.05, max_steps=100), Move(R + 'topple_push', self._topple_push, CLOSED, vmax=0.06, tol_pos=0.004, tol_rot=0.05, max_steps=100), Move(R + 'topple_up', self._topple_up, CLOSED, vmax=self.rt(0.15, 'up'), tol_pos=0.01, tol_rot=0.1, max_steps=80), Wait(R + 'topple_settle', steps=2, grip=CLOSED), Check(R + 'toppled', self._toppled, on_fail=R + 'topple_above', grip=CLOSED)]
         pick = [] if held else [Move(R + 'hover', self._hover, self.g_pre, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200), Move(R + 'descend', self._grasp, self.g_pre, vmax=slow, tol_pos=0.003, tol_rot=0.03, max_steps=120), GripRamp(R + 'close', CLOSED, steps=8), Move(R + 'lift', self._lift, CLOSED, vmax=self.rt(0.15, 'lift'), tol_pos=0.01, tol_rot=0.08, max_steps=120), Check(R + 'lifted', self._lifted, on_fail=R + 'hover', grip=CLOSED)]
+        if lean:
+            pick.insert(1, Check(R + 'toppled', self._toppled, on_fail=R + 'topple_above', grip=self.g_pre))
         if held and self._in_entry(sim):
             return [Move(P + 'drop', self._drop, CLOSED, vmax=0.04, tol_pos=0.0015, tol_rot=0.03, max_steps=100), GripRamp(P + 'release', self.g_pre, steps=5), Wait(P + 'settle', steps=2, grip=self.g_pre), Recover(P + 'recover'), Move(P + 'retreat', self._retreat, self.g_pre, vmax=0.15, tol_pos=0.01, tol_rot=0.1, max_steps=100)]
         first = (self._topple_above if topple else self._hover) if not held else None
@@ -562,6 +576,40 @@ class SeatNut(_Skill):
 
     def _topple_push(self, sim):
         return self._topple_site(sim, 0.5 * self.p.thickness + self._push_past(), self._push_frac() * self.p.across_flats)
+
+    def _topple_above_lean(self, sim):
+        if self.phases[self.i].t == 0:
+            self._mem.pop('tc', None)
+            self._mem.pop('tdirect', None)
+        if 'tdirect' not in self._mem:
+            self._mem['tdirect'] = NT_DIRECT and self._topple_direct_ok(sim)
+        if self._mem['tdirect']:
+            return self._topple_down(sim)
+        return self._topple_above(sim)
+
+    def _topple_direct_ok(self, sim) -> bool:
+        target, _R = self._topple_down(sim)
+        p0, _Rs = _site(sim)
+        pos, R = sim.part_pose(self.name)
+        n = self._topple_dir(sim)[:2]
+        f = np.array([-n[1], n[0]])
+        rc = 0.5 * self.p.across_flats / math.cos(math.pi / 6)
+        top = float(pos[2]) + rc
+        tip_off = _PADZ[0] + PAD_HALF_LEN
+        others = [o for o in sim.env._parts if o != self.name and sim.part_pose(o)[0][2] < 0.3]
+        for u in np.linspace(0.0, 1.0, 41):
+            q = p0 + u * (target - p0)
+            tip = float(q[2]) - tip_off
+            d = q[:2] - pos[:2]
+            if abs(float(d @ n)) < 0.5 * self.p.thickness + NT_GROW and abs(float(d @ f)) < rc + NT_GROW and (tip < top + NT_CLEAR):
+                return False
+            if tip < NT_LOW:
+                if self.seat.pose.distance(q[:2]) < NT_GROW:
+                    return False
+                for o in others:
+                    if float(np.linalg.norm(sim.part_pose(o)[0][:2] - q[:2])) < _part(sim, o).footprint + NT_GROW:
+                        return False
+        return True
 
     def _topple_up(self, sim):
         return self._topple_site(sim, 0.5 * self.p.thickness + self._push_past(), self.p.across_flats + 0.05)
@@ -798,6 +846,13 @@ SI_SIDEINSERT = os.environ.get('RC_SI_SIDEINSERT', '1') == '1'
 SIDE_INSERT_SIM = True
 SI_M24SEAT = os.environ.get('RC_SI_M24SEAT', '1') == '1'
 M24SEAT_SIM = True
+SI_STALLFIX = os.environ.get('RC_SI_STALLFIX', '1') == '1'
+STALLFIX_SIM = True
+
+def _no_stall(m, only=True):
+    if only and SI_STALLFIX and STALLFIX_SIM:
+        m.no_stall = True
+    return m
 SIDE_MAX_DIAMETER = 0.0165
 SIDE_FORCE_MAX = 90.0
 SIDE_Q_MIN = 0.8
@@ -884,7 +939,7 @@ class InsertBolt(_Skill):
 
     def _place_phases(self):
         slide = [GripRamp(P + 'release_slide', SIDE_SLIDE_G, steps=SIDE_SLIDE_STEPS)] if self._mem.get('side_plan') else []
-        return [Move(P + 'drop', self._drop, CLOSED, vmax=0.04, tol_pos=0.0015, tol_rot=0.03, max_steps=120), *slide, GripRamp(P + 'release', self.g_pre, steps=5), Wait(P + 'settle', steps=2, grip=self.g_pre), Move(P + 'backoff', self._backoff, self.g_pre, vmax=0.1, tol_pos=0.006, tol_rot=0.1, max_steps=100), Recover(P + 'recover'), Move(P + 'retreat', self._retreat, self.g_pre, vmax=0.15, tol_pos=0.01, tol_rot=0.1, max_steps=100)]
+        return [_no_stall(Move(P + 'drop', self._drop, CLOSED, vmax=0.04, tol_pos=0.0015, tol_rot=0.03, max_steps=120), only=self.p.diameter <= SIDE_MAX_DIAMETER), *slide, GripRamp(P + 'release', self.g_pre, steps=5), Wait(P + 'settle', steps=2, grip=self.g_pre), Move(P + 'backoff', self._backoff, self.g_pre, vmax=0.1, tol_pos=0.006, tol_rot=0.1, max_steps=100), Recover(P + 'recover'), Move(P + 'retreat', self._retreat, self.g_pre, vmax=0.15, tol_pos=0.01, tol_rot=0.1, max_steps=100)]
 
     def _upright_phases(self, sim, held: bool):
         self.width = self.p.across_flats
@@ -1376,7 +1431,7 @@ class WasherOverHole(_Skill):
         fast, slow = (0.25, 0.06)
         pick = [] if self.held_now(sim) else [MoveDirect(R + 'hover', self._hover, self.g_free, vmax=fast, tol_pos=0.006, tol_rot=0.04, max_steps=200), MoveDirect(R + 'descend', self._grasp, self.g_free, vmax=slow, tol_pos=0.0008 if not self.inner else 0.0015, tol_rot=0.02, settle=0.003, max_steps=120), Wait(R + 'steady', steps=1, grip=self.g_free), GripRamp(R + 'grip', self.g_hold, steps=8), Move(R + 'lift', self._lift, self.g_carry, vmax=0.12, tol_pos=0.01, tol_rot=0.08, max_steps=120), Check(R + 'lifted', self._lifted, on_fail=R + 'hover', grip=self.g_carry)]
         carry = Move(R + 'carry', self._carry, self.g_carry, vmax=fast, tol_pos=0.004, tol_rot=0.03, max_steps=250)
-        out = pick + [carry, Check(R + 'held', self._held, on_fail=R + 'hover', grip=self.g_carry), Move(R + 'preplace', self._preplace, self.g_carry, vmax=0.03, tol_pos=0.0006, tol_rot=0.02, max_steps=120), Move(P + 'drop', self._drop, self.g_carry, vmax=0.02, tol_pos=0.0006, tol_rot=0.02, max_steps=120)] + ([_SoftRelease(P + 'release', self._release_cmd, steps=5), _SoftRelease(P + 'settle', self._release_cmd, steps=WASHER_SOFT_WAIT), GripRamp(P + 'release_open', self.g_free, steps=3)] if SIM_WASHER_SOFT and (not self.inner) else [GripRamp(P + 'release', self.g_free, steps=5), Wait(P + 'settle', steps=2, grip=self.g_free)]) + [Recover(P + 'recover'), Move(P + 'retreat', self._retreat, self.g_free, vmax=0.12, tol_pos=0.01, tol_rot=0.1, max_steps=100)]
+        out = pick + [carry, Check(R + 'held', self._held, on_fail=R + 'hover', grip=self.g_carry), _no_stall(Move(R + 'preplace', self._preplace, self.g_carry, vmax=0.03, tol_pos=0.0006, tol_rot=0.02, max_steps=120)), _no_stall(Move(P + 'drop', self._drop, self.g_carry, vmax=0.02, tol_pos=0.0006, tol_rot=0.02, max_steps=120))] + ([_SoftRelease(P + 'release', self._release_cmd, steps=5), _SoftRelease(P + 'settle', self._release_cmd, steps=WASHER_SOFT_WAIT), GripRamp(P + 'release_open', self.g_free, steps=3)] if SIM_WASHER_SOFT and (not self.inner) else [GripRamp(P + 'release', self.g_free, steps=5), Wait(P + 'settle', steps=2, grip=self.g_free)]) + [Recover(P + 'recover'), Move(P + 'retreat', self._retreat, self.g_free, vmax=0.12, tol_pos=0.01, tol_rot=0.1, max_steps=100)]
         for ph in out:
             ph.fuse = False
         return out
