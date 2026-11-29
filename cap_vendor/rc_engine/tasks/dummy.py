@@ -1,26 +1,15 @@
-"""dummy_v0 (M1): scripted env with no physics; proves the service contract without MuJoCo."""
 from __future__ import annotations
-
 from dataclasses import replace
-
 import numpy as np
 from PIL import Image, ImageDraw
-
 from ..env import StepResult, hash_state
 from ..schema import NUM_JOINTS, POLICY_CAMERAS, GoalSet, JointDelta, RawObs, TaskSpec
-
-SPEC = TaskSpec(
-    task_id="dummy_v0",
-    description="Scripted stand-in: drive the 6 joints to a seeded target. No physics.",
-    episode_length=50,
-    control_hz=20,
-    cameras=POLICY_CAMERAS,
-)
+SPEC = TaskSpec(task_id='dummy_v0', description='Scripted stand-in: drive the 6 joints to a seeded target. No physics.', episode_length=50, control_hz=20, cameras=POLICY_CAMERAS)
 SUCCESS_TOL = 0.01
 
-
 class DummyEnv:
-    def __init__(self, spec: TaskSpec = SPEC) -> None:
+
+    def __init__(self, spec: TaskSpec=SPEC) -> None:
         self.spec = replace(spec, nominal_goal=GoalSet(), episode_goal=GoalSet())
         target = np.random.Generator(np.random.PCG64(0)).uniform(-1.0, 1.0, (2, NUM_JOINTS))[1]
         self._stage(self.spec.nominal_goal, target, 0)
@@ -54,13 +43,12 @@ class DummyEnv:
 
     @staticmethod
     def _frames(joints: np.ndarray) -> dict[str, np.ndarray]:
-        """Three projections of the same scripted joint state in this synthetic API fixture."""
         angles = np.cumsum(joints)
         points = np.cumsum(np.column_stack([np.cos(angles), np.sin(angles), np.sin(joints)]), axis=0)
         points = np.vstack([np.zeros(3), points])
         frames = {}
         for camera, (u, v) in zip(POLICY_CAMERAS, ((0, 1), (1, 2), (0, 2))):
-            image = Image.new("RGB", (camera.width, camera.height), (38, 48, 58))
+            image = Image.new('RGB', (camera.width, camera.height), (38, 48, 58))
             draw = ImageDraw.Draw(image)
             xy = [(camera.width / 2 + 25 * p[u], camera.height / 2 - 25 * p[v]) for p in points]
             draw.line(xy, fill=(220, 180, 110), width=5)
@@ -68,15 +56,7 @@ class DummyEnv:
         return frames
 
     def _stage(self, goal: GoalSet, target: np.ndarray, seed: int) -> None:
-        goal.stage(lambda: self._frames(target), {"seed": seed, "variant": 0,
-                   "wrist_joint_pos": target.tolist()}, eager=False)
+        goal.stage(lambda: self._frames(target), {'seed': seed, 'variant': 0, 'wrist_joint_pos': target.tolist()}, eager=False)
 
     def _obs(self) -> RawObs:
-        return RawObs(
-            images=self._frames(self.joint_pos),
-            joint_pos=self.joint_pos.copy(),
-            joint_vel=self.joint_vel.copy(),
-            gripper=self.gripper,
-            ee_pos=self.joint_pos[:3].copy(),
-            ee_quat=np.array([1.0, 0.0, 0.0, 0.0]),
-        )
+        return RawObs(images=self._frames(self.joint_pos), joint_pos=self.joint_pos.copy(), joint_vel=self.joint_vel.copy(), gripper=self.gripper, ee_pos=self.joint_pos[:3].copy(), ee_quat=np.array([1.0, 0.0, 0.0, 0.0]))
